@@ -131,8 +131,8 @@ const TokenChoice = ({
                       {lendable ? "Borrowable" : "Not borrowable"}
                       {!lendable && (
                         <InfoTip label="About borrowing" align="start">
-                          Shares on {TOKEN_NAME[c.issuer]} aren’t borrowable. Shares on xStocks can back a
-                          loan.
+                          You can&rsquo;t borrow against {TOKEN_NAME[c.issuer]} shares. Pick xStocks if you
+                          might borrow against this stock later.
                         </InfoTip>
                       )}
                     </>

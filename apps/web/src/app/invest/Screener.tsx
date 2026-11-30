@@ -270,10 +270,8 @@ export const Screener = ({
                   : `${shown.length} of ${rows.length}`}
           </span>
           <InfoTip label="About this list" align="start">
-            Showing the stocks deep enough for a normal order. Search finds any other tokenised stock with a
-            market; thin ones show roughly the largest order they take. Prices, holders, volume and 24h moves
-            are live. Charts are the underlying share&rsquo;s own history, re-levelled onto the token&rsquo;s
-            live price &mdash; the two trade a little apart.
+            Only stocks you can buy at a normal order size are listed. Can&rsquo;t see one? Search for it:
+            smaller ones show the largest order they can take.
           </InfoTip>
         </div>
         <div className="flex w-full flex-wrap items-center gap-1 sm:w-auto">

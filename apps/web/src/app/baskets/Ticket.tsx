@@ -359,7 +359,7 @@ const EnrollmentStep = ({
     <Swap amount={amount} assetCount={assetCount}>
       <TipLine
         k="Your portfolio"
-        tip="Your own smart account on Glider. The assets are held in it for you, not pooled into one basket token."
+        tip="A Glider account that is yours alone. You own the stocks in it directly, not a share of a pooled fund."
       >
         New
       </TipLine>
@@ -437,9 +437,9 @@ export const RebalanceSheet = ({
         </TipLine>
         <TipLine
           k="Execution"
-          tip="Glider trades in the background. The sheet closes once it has accepted the request, not once the trades have settled."
+          tip="Glider makes the trades after you confirm, so the stocks can arrive a little after this closes."
         >
-          Starts asynchronously
+          In the background
         </TipLine>
       </dl>
     </div>
@@ -1055,7 +1055,7 @@ export const ExitSheet = ({
                   {manual && <TipLine k="Portfolio value">{usd(account.totalValueUsd)}</TipLine>}
                   <TipLine
                     k="Assets in account"
-                    tip="Everything the portfolio holds, whether or not this withdrawal takes it."
+                    tip="How many different assets the portfolio holds, not how many this withdrawal takes."
                   >
                     {count}
                   </TipLine>

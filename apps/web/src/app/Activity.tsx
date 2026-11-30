@@ -1,6 +1,6 @@
 import { useMemo, type ReactNode } from "react";
 import { Button, ButtonLink } from "../ui/Button";
-import { Chevron, InfoTip, Pagination, StatusChip } from "../ui/ds";
+import { Chevron, Pagination, StatusChip } from "../ui/ds";
 import { Close, Download, Search } from "../ui/icons";
 import { type Event, type Group } from "@mercury/view";
 import { downloadCsv } from "./activity-export";
@@ -160,10 +160,6 @@ export const Activity = () => {
                 `${total} ${total === 1 ? "event" : "events"}`
               )}
             </span>
-            <InfoTip label="About this list" align="start">
-              Open any row for what it was made of and the transaction behind it on Solana. Nothing here is a
-              number you have to take on trust.
-            </InfoTip>
           </div>
           <Button
             icon={<Download />}

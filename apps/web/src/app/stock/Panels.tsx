@@ -60,8 +60,8 @@ export const Stats = ({ p }: { p: Priced }) => {
             <span className="flex items-center gap-2 text-ds-muted">
               Live
               <InfoTip label="Where these come from">
-                The ranges and returns follow {p.instrument.name}&rsquo;s own share price. Volume and holders
-                are read from Solana, where the token trades. Nothing here is typed in by us.
+                The ranges and returns are for {p.instrument.name}&rsquo;s real shares. Volume and holders are
+                for the token you buy here.
               </InfoTip>
             </span>
           }

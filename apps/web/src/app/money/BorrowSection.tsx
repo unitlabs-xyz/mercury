@@ -64,8 +64,9 @@ export const BorrowSection = () => {
             <StatusChip tone={STATE[b.health]!.tone}>{STATE[b.health]!.label}</StatusChip>
           )}
           <InfoTip label="How borrowing works" align="start">
-            USDC from Kamino, without selling. Nothing is pledged until you borrow, and then only what the
-            loan needs. We lend to 80% of Kamino&apos;s limit, so a normal dip does not trigger a sale.
+            Borrow USDC from Kamino against your stocks without selling them. Only the shares a loan needs are
+            pledged. Mercury keeps you to 80% of what Kamino allows, so a normal dip won&apos;t trigger a
+            sale. A big fall can: Kamino then sells some of your shares to repay the loan.
           </InfoTip>
         </div>
         {b && (

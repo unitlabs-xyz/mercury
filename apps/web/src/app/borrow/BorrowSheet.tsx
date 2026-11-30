@@ -371,16 +371,14 @@ export const BorrowSheet = ({
                       {reading && (
                         <TipLine
                           k="Interest so far"
-                          tip="Read from this wallet's past, which is being read now."
+                          tip="Mercury is still reading this wallet's loan history to tell interest apart from what you borrowed."
                         >
                           {READING_HISTORY}
                         </TipLine>
                       )}
                       {!reading && b.principalUsdc !== null && b.interestUsdc !== null && (
                         <>
-                          <TipLine k="Borrowed" tip="What you borrowed and have not repaid yet.">
-                            {usd(b.principalUsdc)}
-                          </TipLine>
+                          <TipLine k="Borrowed">{usd(b.principalUsdc)}</TipLine>
                           <TipLine
                             k="Interest so far"
                             tip={`Builds by the second at ${pctOf(b.borrowApy)} a year, variable, and is paid off with the loan.`}
