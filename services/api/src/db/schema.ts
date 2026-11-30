@@ -13,6 +13,7 @@ import {
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 
 /**
  * The read model, per docs/05. Two rules hold throughout and have no exceptions:
@@ -44,6 +45,18 @@ export const users = pgTable(
     email: text("email"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     displayCurrency: text("display_currency").notNull().default("USD"),
+    /**
+     * The Earn vault new cash goes to by default: the last one this person moved
+     * money into. Null is the app's default. Nothing moves on its own; this only
+     * preselects a vault.
+     */
+    earnVault: text("earn_vault"),
+    /**
+     * When this person accepted Earn's risks, and which wording they saw.
+     * Deposits need the current wording accepted; a new wording asks again.
+     */
+    earnRiskAcceptedAt: timestamp("earn_risk_accepted_at", { withTimezone: true }),
+    earnRiskVersion: text("earn_risk_version"),
   },
   (t) => [uniqueIndex("user_privy_user_id_idx").on(t.privyUserId)],
 );
@@ -283,7 +296,8 @@ export const lots = pgTable(
      */
     unitCostUsd: usd("unit_cost_usd").notNull(),
     /**
-     * The charge for sponsoring the trade that wrote this lot.
+     * The charge on the trade that wrote this lot: the network cost and
+     * Mercury's fee, carried in one transfer to the relayer.
      *
      * A cost of trading, kept apart from the price so that the two can be
      * reported as the separate things they are. Zero on an unsponsored trade
@@ -301,6 +315,15 @@ export const lots = pgTable(
      */
     referencePriceUsd: usd("reference_price_usd"),
     acquiredAt: timestamp("acquired_at", { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * When the lot entered Mercury, which a position is replayed in order of.
+     *
+     * The same moment as `acquiredAt` for everything written so far. An imported
+     * lot is the first that differs: bought in March, recorded today. Replaying
+     * it by when it was bought would apply last month's sell to shares that were
+     * not here yet.
+     */
+    recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
     source: text("source", { enum: ["buy", "transfer_in", "dividend", "basket"] }).notNull(),
     /** True when we inferred the cost. The UI has to say so. */
     isEstimated: boolean("is_estimated").notNull().default(false),
@@ -309,7 +332,43 @@ export const lots = pgTable(
   (t) => [index("lot_user_token_idx").on(t.userId, t.tokenId)],
 );
 
-/** A derived rollup, per user per instrument. Rebuildable from lots at any time. */
+/**
+ * Shares that left: a sell, or a transfer out position-sync noticed. The other
+ * half of `lot`. A position is a replay of the two in the order they were
+ * recorded, at average cost (`replayPosition` in @mercury/core), so the cost of
+ * shares that left goes with them rather than staying to be mixed into the next
+ * purchase.
+ */
+export const disposals = pgTable(
+  "disposal",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    tokenId: uuid("token_id")
+      .notNull()
+      .references(() => tokens.id),
+    instrumentId: uuid("instrument_id")
+      .notNull()
+      .references(() => instruments.id),
+    /** Smallest unit, as it left. */
+    tokenQty: bigint("token_qty", { mode: "bigint" }).notNull(),
+    /** token_qty x the multiplier in force when it left. For reading; the replay counts tokens. */
+    shares: usd("shares").notNull(),
+    kind: text("kind", { enum: ["sell", "transfer_out"] }).notNull(),
+    /** The sell that wrote it. Unique, so a sell settled twice removes its shares once. */
+    orderId: uuid("order_id"),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("disposal_user_token_idx").on(t.userId, t.tokenId),
+    uniqueIndex("disposal_order_idx").on(t.orderId),
+  ],
+);
+
+/** A derived rollup, per user per instrument. Rebuildable from lots and disposals at any time. */
 export const positions = pgTable(
   "position",
   {
@@ -337,7 +396,7 @@ export const positions = pgTable(
      * and spread that were paid to get in.
      */
     referenceBasisUsd: usd("reference_basis_usd").notNull().default("0"),
-    /** Sponsorship fees paid to acquire the shares still held. */
+    /** Trading charges paid to acquire the shares still held: network cost and Mercury's fee. */
     feeUsd: usd("fee_usd").notNull().default("0"),
     avgUnitCostUsd: usd("avg_unit_cost_usd").notNull(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -382,8 +441,21 @@ export const orders = pgTable(
       enum: ["pending", "executing", "filled", "queued", "cancelled", "refused"],
     }).notNull(),
     txSignature: text("tx_signature"),
-    /** What the relayer charged to sponsor this order, read off the chain. */
+    /**
+     * What the relayer took in this order's transaction, read off the chain:
+     * the network cost and Mercury's fee together, since one transfer carries
+     * both. `mercuryFeeUsd` is the part of it that was revenue.
+     */
     feeUsd: usd("fee_usd"),
+    /**
+     * Mercury's own fee, as the transaction was built with it.
+     *
+     * Both halves of the charge land in the relayer's one USDC account, so the
+     * chain cannot tell revenue from repaid gas; the build can, and this is
+     * where it says so. Written with the decision it belongs to, every time the
+     * order is re-priced, so it is null on a row whose last pass built nothing.
+     */
+    mercuryFeeUsd: usd("mercury_fee_usd"),
     /**
      * What a sell made against the basis it removed, before its own fee.
      *
@@ -399,6 +471,17 @@ export const orders = pgTable(
   },
   (t) => [
     index("order_user_created_idx").on(t.userId, t.createdAt),
+    /* Time-first, so a range query that does not name a user can use an index.
+       Every other index on this table leads with user_id, and a leading
+       user_id cannot serve a query that does not filter on it — "every order
+       last Tuesday, by status" would be a sequential scan over a table live
+       traffic is writing to.
+
+       Added for the admin dashboard, which has since been removed. Kept
+       deliberately: it is applied in every environment already, it is what
+       any future reporting over a date range needs, and dropping it would be
+       a DDL change against a live table for no gain. */
+    index("order_created_status_idx").on(t.createdAt, t.status),
     // One signature, one order. This is what makes confirm idempotent in
     // subsystem 3, where a double submit would otherwise write a second lot.
     uniqueIndex("order_tx_signature_idx").on(t.txSignature),
@@ -430,6 +513,10 @@ export const activities = pgTable(
   },
   (t) => [
     index("activity_user_occurred_idx").on(t.userId, t.occurredAt, t.id),
+    /* Activity by kind over a range. The two indexes around it both lead with
+       user_id, which cannot serve a query that does not filter on one. Added
+       for the removed admin dashboard and kept — see order_created_status_idx. */
+    index("activity_occurred_kind_idx").on(t.occurredAt, t.kind),
     index("activity_basket_portfolio_idx").on(t.userId, t.basketPortfolioId, t.occurredAt),
     /**
      * The idempotency guarantee. A movement seen twice — a crash between
@@ -455,8 +542,12 @@ export type WalletStream = typeof walletStreams.$inferSelect;
 
 /**
  * People who asked to be told when Mercury opens. Not users: nobody here has
- * signed in, so this is the one table that holds an email, and it is never
- * joined to anything. Read only through the admin export or the database.
+ * signed in, and it is never joined to anything.
+ *
+ * Nothing reads or writes it any more. The waitlist was removed when the beta
+ * opened to everyone (docs/archive/waitlist), and the table was kept, rows and
+ * all, because the signups are the one part of it that cannot be rebuilt. It
+ * stays defined here so that no generated migration drops it by accident.
  */
 export const waitlist = pgTable(
   "waitlist",
@@ -489,12 +580,6 @@ export const waitlist = pgTable(
     /**
      * When the "Mercury is live" email went out, and the only record that it
      * did. Null means it has not.
-     *
-     * In the database rather than beside whoever sent it, because two things
-     * send it now — the script by hand and the scheduled job — and a sender
-     * that remembers privately will mail someone the other has already
-     * reached. Adding to Privy's allowlist twice is free; emailing twice is
-     * not.
      */
     betaMailedAt: timestamp("beta_mailed_at", { withTimezone: true }),
   },
@@ -504,7 +589,6 @@ export const waitlist = pgTable(
     uniqueIndex("waitlist_slug_idx").on(t.slug),
   ],
 );
-export type WaitlistEntry = typeof waitlist.$inferSelect;
 
 /**
  * What an account was worth, once an hour.
@@ -558,8 +642,20 @@ export const portfolioSnapshots = pgTable(
      * for them would be inventing a reading nobody took.
      */
     debtUsd: usd("debt_usd").notNull().default("0"),
+    /**
+     * What was in Earn, apart from the total that counts it. Null on readings
+     * from before Earn. Read back when Kamino cannot be, as debt is.
+     */
+    earnUsd: usd("earn_usd"),
   },
-  (t) => [primaryKey({ columns: [t.userId, t.capturedAt] })],
+  (t) => [
+    primaryKey({ columns: [t.userId, t.capturedAt] }),
+    /* max(captured_at) over the whole table, and the latest reading per user.
+       The primary key leads with user_id, so neither can use it: a max would
+       walk the entire PK index. Added for the removed admin dashboard and
+       kept — see order_created_status_idx. */
+    index("portfolio_snapshot_captured_idx").on(t.capturedAt),
+  ],
 );
 export type PortfolioSnapshot = typeof portfolioSnapshots.$inferSelect;
 
@@ -645,6 +741,44 @@ export const loanAlerts = pgTable("loan_alert", {
 export type LoanAlert = typeof loanAlerts.$inferSelect;
 
 /**
+ * Something worth telling, and whether it has been read.
+ *
+ * Every notification points at an `activity` row and carries none of its
+ * words: the title and subtitle are read from the row when the inbox is read,
+ * so a deposit `funding/enrich.ts` names a pass later ("From Tron · USDT")
+ * shows the better wording without anything being copied twice.
+ *
+ * The unique index on `activity_id` is the idempotency guarantee, the same job
+ * `activity_signature_mint_idx` does for `activity`: a pass that runs twice
+ * writes one notification.
+ */
+export const notifications = pgTable(
+  "notification",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: ["money_in", "dividend", "loan_alert"] }).notNull(),
+    activityId: uuid("activity_id")
+      .notNull()
+      .references(() => activities.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    /** Null while unread. Set once: reading it again keeps the first time. */
+    readAt: timestamp("read_at", { withTimezone: true }),
+  },
+  (t) => [
+    index("notification_user_created_idx").on(t.userId, t.createdAt, t.id),
+    /* The badge. Partial, so it stays as small as the unread set. */
+    index("notification_unread_idx")
+      .on(t.userId)
+      .where(sql`${t.readAt} is null`),
+    uniqueIndex("notification_activity_idx").on(t.activityId),
+  ],
+);
+export type Notification = typeof notifications.$inferSelect;
+
+/**
  * A deposit we quoted, from the moment we quoted it.
  *
  * The row exists before the user sees an address, which is the whole point.
@@ -660,11 +794,10 @@ export const fundingIntents = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     /**
-     * The id Relay gave the quote we minted.
+     * The id Relay gave the quote we minted, and the deposit's identity.
      *
-     * Not an identity. Relay regenerates the quote on over- or underpayment
-     * and the fill lands under a new id, so this is what we asked for and not
-     * necessarily what happened. `deposit_address` is the identity.
+     * One quote is one deposit, for the reason `funding_intent_request_idx`
+     * gives below.
      */
     relayRequestId: text("relay_request_id").notNull(),
     originChainId: integer("origin_chain_id").notNull(),
@@ -685,6 +818,14 @@ export const fundingIntents = pgTable(
     recipientAddress: text("recipient_address").notNull(),
     /** USDC base units. Indicative at mint time, and never updated. */
     quotedOutRaw: text("quoted_out_raw"),
+    /**
+     * Mercury's fee in the quote, in dollars, as Relay reported it. Null when
+     * the deposit was charged none — Circle's USDC, or no recipient set.
+     *
+     * Relay holds every deposit's fee as one balance until it is claimed, so
+     * this is the only record of which deposit each part of it came from.
+     */
+    mercuryFeeUsd: usd("mercury_fee_usd"),
     status: text("status").notNull().default("waiting"),
     inTxHash: text("in_tx_hash"),
     outTxHash: text("out_tx_hash"),
@@ -694,16 +835,16 @@ export const fundingIntents = pgTable(
   },
   (t) => [
     index("funding_intent_user_created_idx").on(t.userId, t.createdAt),
+    /* Deposits by chain and status over a range — which chains money arrives
+       from, and whether that is changing. Added for the removed admin
+       dashboard and kept — see order_created_status_idx. */
+    index("funding_intent_created_chain_idx").on(t.createdAt, t.originChainName, t.status),
     /**
      * The deposit's identity, and the webhook's idempotency.
      *
      * One quote is one deposit: the amount is fixed by a signature before
      * Relay ever sees it, so Relay has nothing to regenerate and the id it
-     * gave us stays the id the fill lands under. That was not true while
-     * deposit addresses existed — an open address is reusable, and Relay
-     * reissues a quote on over- or underpayment — which is why this index was
-     * briefly a partial one over a `deposit_address` column that no longer
-     * exists.
+     * gave us stays the id the fill lands under.
      */
     uniqueIndex("funding_intent_request_idx").on(t.relayRequestId),
   ],
@@ -740,7 +881,7 @@ export const basketAssets = pgTable(
 
 export type BasketAsset = typeof basketAssets.$inferSelect;
 
-/** A basket somebody wrote for themselves. Slugs share a namespace with the curated catalogue; see `slugFor`. */
+/** A basket somebody wrote for themselves. Slugs share a namespace with the curated shelf; see `slugFor`. */
 export const customBaskets = pgTable(
   "custom_basket",
   {
@@ -764,3 +905,34 @@ export const customBaskets = pgTable(
 );
 
 export type CustomBasketRow = typeof customBaskets.$inferSelect;
+
+/**
+ * Money moved into and out of the Earn vault, one row per transaction.
+ *
+ * What makes "earned so far" knowable: the vault reports only what the shares
+ * are worth now, so what was earned is that, less what went in, plus what came
+ * back out. The chain has the same facts, but reading every past transaction
+ * back to answer one number on a screen is not something to do per request.
+ */
+export const earnEvents = pgTable(
+  "earn_event",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    /** deposit or withdraw. */
+    kind: text("kind").notNull(),
+    /** USDC that left the wallet (deposit) or arrived in it (withdraw). */
+    usdcAmount: usd("usdc_amount").notNull(),
+    vault: text("vault").notNull(),
+    txSignature: text("tx_signature").notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull(),
+    recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index("earn_event_user_idx").on(t.userId, t.vault),
+    // Confirming the same transaction twice writes nothing new.
+    uniqueIndex("earn_event_signature_idx").on(t.txSignature),
+  ],
+);

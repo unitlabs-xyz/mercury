@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { logger } from "../../log/index.js";
 import type {
   BasketExitAsset,
   BasketExitMessage,
@@ -46,6 +47,8 @@ import type {
 
 const allocations = (assets: readonly { assetId: string; weightBps: number }[]) =>
   assets.map(({ assetId, weightBps }) => `${assetId}:${weightBps}`).sort();
+
+const log = logger("baskets");
 
 export class BasketError extends Error {
   constructor(
@@ -232,7 +235,10 @@ export class BasketService {
                 partial: positions.warnings.length > 0,
               };
             } catch (error) {
-              console.warn("Glider basket positions unavailable:", item.portfolioId, error);
+              /* `warn` and not `error`: the basket still renders, with the figures
+                 it could not read left null and `partial` set, so this is a
+                 degradation the interface already accounts for. */
+              log.warn({ portfolioId: item.portfolioId, err: error }, "Glider basket positions unavailable");
               return {
                 ...base,
                 totalValueUsd: null,
@@ -648,7 +654,7 @@ export class BasketService {
       userId,
       slug,
       portfolioId: portfolio.portfolioId,
-      title: `Funded ${basket.name}`,
+      title: `Invested in ${basket.name}`,
       signature,
       mint: USDC_MINT,
       amountRaw,
@@ -686,12 +692,12 @@ export class BasketService {
           occurredAt: action.createdAt.toISOString(),
           title:
             action.kind === "enroll"
-              ? `Enrolled in ${basket.name}`
+              ? `Joined ${basket.name}`
               : action.kind === "withdraw_in_kind"
-                ? `Withdrew ${basket.name} assets`
+                ? `Withdrew from ${basket.name}`
                 : action.kind === "liquidate_to_usdc"
-                  ? `Exited ${basket.name} to USDC`
-                  : "Manual rebalance",
+                  ? `Sold ${basket.name} to cash`
+                  : `Rebalanced ${basket.name}`,
           subtitle: action.kind === "enroll" ? "Portfolio created" : (state ?? "Status unavailable"),
           amountUsd: null,
           tokenQuantity: null,
@@ -706,7 +712,7 @@ export class BasketService {
         kind: "basket_funding",
         occurredAt: item.occurredAt.toISOString(),
         title: item.title,
-        subtitle: "Transfer between your accounts",
+        subtitle: "Between accounts",
         amountUsd: item.amountUsd,
         tokenQuantity: null,
         txSignature: item.txSignature,
@@ -1035,8 +1041,8 @@ export class BasketService {
       integratorSwapFeeBps: fee.status === "fulfilled" ? fee.value : null,
     };
     if (allocation.status === "rejected")
-      console.warn("Glider allocation breakdown unavailable:", slug, allocation.reason);
-    if (fee.status === "rejected") console.warn("Glider strategy fee unavailable:", slug, fee.reason);
+      log.warn({ slug, err: allocation.reason }, "Glider allocation breakdown unavailable");
+    if (fee.status === "rejected") log.warn({ slug, err: fee.reason }, "Glider strategy fee unavailable");
     const complete = allocation.status === "fulfilled" && fee.status === "fulfilled";
     this.insightsCache.set(basket.providerId, value, complete ? FRESH_MS : RETRY_MS);
     return value;
@@ -1053,7 +1059,7 @@ export class BasketService {
       this.performanceCache.set(id, value, FRESH_MS);
       return value;
     } catch (error) {
-      console.warn("Glider strategy performance unavailable:", id, error);
+      log.warn({ strategyId: id, err: error }, "Glider strategy performance unavailable");
       this.performanceCache.set(id, null, RETRY_MS);
       return null;
     }

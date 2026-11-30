@@ -19,7 +19,7 @@ const base = {
   portfolio: {},
   money: {},
   activity: {},
-  waitlist: {},
+  notifications: {},
   fills: {},
   borrow: {},
   basketTemplates: {},

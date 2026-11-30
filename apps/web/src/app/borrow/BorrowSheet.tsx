@@ -3,9 +3,21 @@ import { useBorrow, useBorrowAction } from "../../api/borrow";
 import { useInstrument, useInstruments } from "../../market/hooks";
 import { Button } from "../../ui/Button";
 import { PanelHeader, SidePanel } from "../../ui/Dialog";
+import { StatusChip } from "../../ui/ds";
 import { Alert, Check } from "../../ui/icons";
-import { borrowChoices, pct, pickRow, planBorrow, usd, type BorrowRow, type BorrowTab } from "@mercury/view";
+import {
+  borrowChoices,
+  ceilCents,
+  interestText,
+  pct,
+  pickRow,
+  planBorrow,
+  usd,
+  type BorrowRow,
+  type BorrowTab,
+} from "@mercury/view";
 import { Mark } from "../invest/shared";
+import { TipLine } from "../review";
 import { LoanMeter, loanNow, loanShape } from "../money/LoanMeter";
 import { Skeleton, SkeletonRows } from "../portfolio/ui";
 import { Fact, RailLine } from "../stock/Panels";
@@ -90,7 +102,7 @@ export const BorrowSheet = ({
       : tab === "repay"
         ? "Repay your loan"
         : tab === "pledge"
-          ? "Pledge more stock"
+          ? "Add collateral"
           : "Take collateral back";
 
   return (
@@ -135,7 +147,7 @@ export const BorrowSheet = ({
             <p className="mt-2 text-[12px] leading-[1.5]">
               Prices fell, so your loan is past the 80% limit. We pause new borrowing and withdrawals well
               before Kamino&apos;s line, so your shares are not sold on a small dip. Repay{" "}
-              {usd(b.overTargetUsd)}, or pledge more stock, to unlock both.
+              {usd(b.overTargetUsd)}, or add collateral, to unlock both.
             </p>
             <div className="mt-3 flex gap-1">
               <Button
@@ -145,7 +157,7 @@ export const BorrowSheet = ({
                 Repay {usd(b.overTargetUsd)}
               </Button>
               {borrowChoices(b, "pledge").length > 0 && (
-                <Button onClick={() => (setTab("pledge"), setAmount(""))}>Pledge more</Button>
+                <Button onClick={() => (setTab("pledge"), setAmount(""))}>Add collateral</Button>
               )}
             </div>
           </div>
@@ -157,9 +169,9 @@ export const BorrowSheet = ({
               (choices.length === 0 ? (
                 <p className="mt-5 flex h-[52px] items-center rounded-lg bg-ds-panel px-4 text-[14px] text-ds-muted">
                   {tab === "pledge"
-                    ? "No accepted stock is free in the wallet to pledge."
+                    ? "No accepted stock is free in the wallet to add as collateral."
                     : tab === "withdraw"
-                      ? "Nothing is pledged yet."
+                      ? "No collateral yet."
                       : "None of your stocks can be borrowed against yet."}
                 </p>
               ) : (
@@ -220,7 +232,7 @@ export const BorrowSheet = ({
                       ) : (
                         <Fact k="Can come back">{max.toFixed(4)}</Fact>
                       )}
-                      <Fact k="Pledged">
+                      <Fact k="Collateral">
                         {row.depositedTokens > 0 ? row.depositedTokens.toFixed(4) : "None yet"}
                       </Fact>
                       <Fact k="Lends">{pct(row.ltv * b.safetyTarget * 100, 0)} of value</Fact>
@@ -270,17 +282,17 @@ export const BorrowSheet = ({
               {tab === "borrow" &&
                 row &&
                 (b.borrowableNowUsd > 0.005 && max - b.borrowableNowUsd > 0.005
-                  ? `Up to ${usd(max)}: ${usd(b.borrowableNowUsd)} against what is pledged, ${usd(
+                  ? `Up to ${usd(max)}: ${usd(b.borrowableNowUsd)} against current collateral, ${usd(
                       max - b.borrowableNowUsd,
-                    )} more by pledging ${row.ticker}`
+                    )} more by adding ${row.ticker} as collateral`
                   : `${pctOf(b.borrowApy)} a year, variable · inside our 80% safety target`)}
-              {tab === "repay" && `Owed ${usd(b.debtUsd)} · ${usd(b.cashUsd)} cash in the wallet`}
+              {tab === "repay" && `${usd(b.cashUsd)} cash in the wallet`}
               {tab === "pledge" &&
                 row &&
                 `${row.depositableTokens.toFixed(4)} ${row.ticker}x free in the wallet · no loan is taken`}
               {tab === "withdraw" &&
                 row &&
-                `${row.depositedTokens.toFixed(4)} ${row.ticker}x pledged · up to ${max.toFixed(4)} can come back`}
+                `${row.depositedTokens.toFixed(4)} ${row.ticker}x in collateral · up to ${max.toFixed(4)} can come back`}
             </p>
 
             {/* What the change does to the loan, as it is typed: the meter with the
@@ -306,20 +318,25 @@ export const BorrowSheet = ({
                     <p className="text-[14px] leading-none font-medium text-ds-ink">Your loan</p>
                     {shows && (
                       <div className="mt-4">
-                        <LoanMeter now={now} next={next} of={basis ? "what you can pledge" : undefined} />
+                        <LoanMeter
+                          now={now}
+                          next={next}
+                          of={basis ? "what you could add as collateral" : undefined}
+                        />
                       </div>
                     )}
                   </div>
                   {/* The figures on the white, under the meter's panel. */}
                   <dl className="mt-5 flex flex-col gap-3 px-1">
+                    {/* In USDC, interest included: the figure "to repay in full" is made of. */}
                     <RailLine k={next ? "Loan after" : "Loan now"}>
                       {next ? (
                         <>
-                          <span className="font-normal text-ds-muted">{usd(b.debtUsd)} → </span>
-                          {usd(preview!.debt)}
+                          <span className="font-normal text-ds-muted">{usd(b.owedUsdc)} → </span>
+                          {usd(preview!.owed)}
                         </>
                       ) : (
-                        usd(b.debtUsd)
+                        usd(b.owedUsdc)
                       )}
                     </RailLine>
                     <RailLine k="Safe unless collateral falls">
@@ -334,8 +351,32 @@ export const BorrowSheet = ({
                         {pctOf(next ? preview!.drop : b.safeUntilDrop)}
                       </span>
                     </RailLine>
-                    <RailLine k="Interest">{pctOf(b.borrowApy)} a year</RailLine>
+                    <RailLine k="Interest rate">{pctOf(b.borrowApy)} a year</RailLine>
                   </dl>
+                  {/*
+                   * What the loan is made of, as rows that add up, the way the
+                   * ticket splits a trade's fees: what was lent, the interest on
+                   * it, and their total, which is what "All" repays. Without the
+                   * ledger's split there is only the total to show.
+                   */}
+                  {tab === "repay" && b.owedUsdc > 0 && (
+                    <dl className="mt-3 flex flex-col gap-3 border-t border-ds-divider px-1 pt-3">
+                      {b.principalUsdc !== null && b.interestUsdc !== null && (
+                        <>
+                          <TipLine k="Borrowed" tip="What you borrowed and have not repaid yet.">
+                            {usd(b.principalUsdc)}
+                          </TipLine>
+                          <TipLine
+                            k="Interest so far"
+                            tip={`Builds by the second at ${pctOf(b.borrowApy)} a year, variable, and is paid off with the loan.`}
+                          >
+                            {interestText(b.interestUsdc)}
+                          </TipLine>
+                        </>
+                      )}
+                      <TipLine k="To repay in full">{usd(ceilCents(b.owedUsdc))}</TipLine>
+                    </dl>
+                  )}
                   {next && preview!.note && (
                     <p className="mt-3 px-1 text-[12px] leading-[1.45] text-ds-muted">{preview!.note}</p>
                   )}
@@ -363,12 +404,23 @@ export const BorrowSheet = ({
                 : tab === "repay"
                   ? `Repay ${value > 0 ? usd(value) : ""}`.trim()
                   : tab === "pledge"
-                    ? "Pledge"
+                    ? "Add collateral"
                     : "Withdraw"}
             </Button>
-            {b.obligation === null && tab === "borrow" && (
-              <p className="mt-3 text-center text-[12px] text-ds-muted">
-                First time: you will sign twice, once to open your Kamino account and once to borrow.
+            {/* Opening the Kamino account is Mercury's to pay. The relayer covers its
+                rent inside this same transaction, so it is paid only if this lands. */}
+            {b.obligation === null && (tab === "borrow" || tab === "pledge") && (
+              <p className="mt-3 flex justify-center">
+                <StatusChip tone="up" size="md">
+                  One-time account setup
+                  {b.setupCostUsd !== null && (
+                    <>
+                      <span className="sr-only">, worth</span>
+                      <s className="ml-1.5">{usd(b.setupCostUsd)}</s>
+                    </>
+                  )}
+                  <span className="ml-1.5 font-medium">Paid by Mercury</span>
+                </StatusChip>
               </p>
             )}
           </>

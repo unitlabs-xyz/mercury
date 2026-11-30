@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import { D, ZERO } from "@mercury/core";
 import type { ChainReader } from "@mercury/chain";
 import { testDb } from "../db/testing.js";
-import { activities, loanAlerts, users, wallets } from "../db/schema.js";
+import { activities, loanAlerts, notifications, users, wallets } from "../db/schema.js";
 import type { Notice, Notifier } from "../notify/ports.js";
 import type { LendingPosition, LendingSource, LendingTerms } from "./ports.js";
 import { watchAllLoans, type WatchDeps } from "./watch-loans.js";
@@ -29,6 +29,7 @@ const terms = (): LendingTerms => ({
       depositedTokens: ZERO,
     },
   ],
+  minPositionUsd: D("0.01"),
   pool: {
     reserve: "usdc",
     availableUsd: D("1000000"),
@@ -54,6 +55,7 @@ const position = (debt: string): LendingPosition => ({
     },
   ],
   debtUsd: D(debt),
+  owedUsdc: D(debt),
   debtBfAdjustedUsd: D(debt),
   allowedBorrowUsd: D("73"),
   liquidationBorrowUsd: D("75"),
@@ -92,6 +94,24 @@ const seed = async (email: string | null = "holder@example.com") => {
  * is the one not watching the page.
  */
 describe("watchAllLoans", () => {
+  it("puts the warning in the inbox too, once", async () => {
+    const { db, userId } = await seed();
+    for (let i = 0; i < 3; i++) await watchAllLoans(db, deps("60", collect().notifier), NOW);
+
+    const [row] = await db.select().from(activities).where(eq(activities.userId, userId));
+    const told = await db.select().from(notifications).where(eq(notifications.userId, userId));
+    expect(told).toHaveLength(1);
+    expect(told[0]!.kind).toBe("loan_alert");
+    expect(told[0]!.activityId).toBe(row!.id);
+  });
+
+  /* The in-app copy is the one we control: it is there even when the mail is not. */
+  it("puts it in the inbox when the mail did not get through", async () => {
+    const { db } = await seed();
+    await watchAllLoans(db, deps("60", collect(false).notifier), NOW);
+    expect(await db.select().from(notifications)).toHaveLength(1);
+  });
+
   it("warns the owner of a loan that has gone past its limit", async () => {
     const { db } = await seed();
     const { sent, notifier } = collect();
@@ -156,6 +176,33 @@ describe("watchAllLoans", () => {
     const { db } = await seed();
     const summary = await watchAllLoans(db, deps("none", collect().notifier), NOW);
     expect(summary.loans).toBe(0);
+  });
+
+  /* Measured 23 October 2026: seventeen wallets' balances read every five minutes to find no loans. */
+  it("reads a wallet's balances only once it knows the wallet owes something", async () => {
+    const { db } = await seed();
+    let reads = 0;
+    const counting = (debt: string): WatchDeps => ({
+      ...deps(debt, collect().notifier),
+      chain: { tokenBalances: async () => (reads++, []), mintConfig: async () => null } as ChainReader,
+    });
+    await watchAllLoans(db, counting("none"), NOW);
+    await watchAllLoans(db, counting("0"), NOW);
+    expect(reads).toBe(0);
+    await watchAllLoans(db, counting("60"), NOW);
+    expect(reads).toBe(1);
+  });
+
+  it("counts a wallet whose loan could not be read as failed, and checks the rest", async () => {
+    const { db } = await seed();
+    const failing: WatchDeps = {
+      ...deps("60", collect().notifier),
+      lending: {
+        ...deps("60", collect().notifier).lending,
+        position: async () => Promise.reject(new Error("429")),
+      },
+    };
+    expect(await watchAllLoans(db, failing, NOW)).toMatchObject({ loans: 0, failed: 1 });
   });
 
   it("still records the alert for somebody with no address to write to", async () => {

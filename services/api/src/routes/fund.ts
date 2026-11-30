@@ -1,9 +1,11 @@
 import { Hono } from "hono";
+import { logger } from "../log/index.js";
 import { z } from "zod";
 import { address as toAddress } from "@solana/kit";
 import type { RelayClient, RelaySource } from "../funding/relay.js";
 import { chainRank, isSupportedChain, SUPPORTED_CHAIN_IDS } from "../funding/chains.js";
 import type { FundingStore } from "../funding/store.js";
+import { depositFeeFor } from "../funding/fees.js";
 // Loads the ContextVariableMap declaration so `c.get("identity")` is typed.
 import type {} from "../auth/middleware.js";
 
@@ -12,6 +14,11 @@ export interface FundDeps {
   readonly store: FundingStore;
   /** What we will not quote below. Sent to the client so it is stated once. */
   readonly minimumUsd: number;
+  /**
+   * Mercury's fee on a deposit Relay has to swap. No recipient, no fee: see
+   * `depositFeeFor`, which is the one place that decides who owes it.
+   */
+  readonly fee: { readonly bps: number; readonly recipient?: string | undefined };
 }
 
 const fail = (code: string, message: string) => ({ error: { code, message } });
@@ -34,6 +41,8 @@ const SubmittedBody = z.object({
 
 /** Chains change rarely and the list is large. Ten minutes is a deploy, not a session. */
 const CHAINS_TTL_MS = 10 * 60_000;
+
+const log = logger("fund");
 
 export function fundRoutes(deps: FundDeps): Hono {
   const app = new Hono();
@@ -78,20 +87,10 @@ export function fundRoutes(deps: FundDeps): Hono {
         name: s.name,
         vmType: s.vmType,
         iconUrl: s.iconUrl,
-        /*
-         * Kept for the frontend that is deployed right now, which builds its
-         * token list out of this and would throw on `undefined.map` without
-         * it. The one replacing it reads /tokens instead and ignores this.
-         *
-         * Remove it once that build is live — a second list of tokens, served
-         * beside the searchable one and shorter than it, is exactly the kind
-         * of thing that is still here in a year.
-         */
-        currencies: s.currencies,
       }));
       return c.json({ chains, minimumUsd: String(deps.minimumUsd) });
     } catch (err) {
-      console.error("fund: could not read Relay's chains", err);
+      log.error({ err }, "could not read Relay's chains");
       return c.json(fail("fund_unavailable", "Deposit options are unavailable right now."), 503);
     }
   });
@@ -150,6 +149,13 @@ export function fundRoutes(deps: FundDeps): Hono {
                   name: t.name,
                   decimals: t.decimals,
                   logoUrl: t.logoUrl,
+                  /*
+                   * What depositing this costs in Mercury's fee, or null. Sent
+                   * so the browser's own preview asks Relay for the same fee
+                   * the server will, without keeping a second list of which
+                   * tokens are free.
+                   */
+                  appFee: depositFeeFor(deps.fee, t),
                 },
               ];
         })
@@ -157,7 +163,7 @@ export function fundRoutes(deps: FundDeps): Hono {
 
       return c.json({ tokens: rows });
     } catch (err) {
-      console.error("fund: could not search Relay's currencies", err);
+      log.error({ err }, "could not search Relay's currencies");
       return c.json(fail("fund_unavailable", "Deposit options are unavailable right now."), 503);
     }
   });
@@ -214,7 +220,7 @@ export function fundRoutes(deps: FundDeps): Hono {
       });
       currency = found.find((t) => t.address.toLowerCase() === parsed.data.currency.toLowerCase());
     } catch (err) {
-      console.error("fund: could not resolve the token", err);
+      log.error({ err }, "could not resolve the token");
       return c.json(fail("fund_unavailable", "Deposit options are unavailable right now."), 503);
     }
 
@@ -254,6 +260,8 @@ export function fundRoutes(deps: FundDeps): Hono {
         originChainId: chain.chainId,
         originCurrency: currency.address,
         amountRaw: parsed.data.amountRaw,
+        /* Decided on the token Relay resolved, not on the address the body named. */
+        appFee: depositFeeFor(deps.fee, { chainId: chain.chainId, address: currency.address }),
       });
 
       const intent = await deps.store.create({
@@ -265,6 +273,7 @@ export function fundRoutes(deps: FundDeps): Hono {
         originCurrencySymbol: currency.symbol,
         recipientAddress: wallet,
         quotedOutRaw: quote.details.outRaw,
+        mercuryFeeUsd: quote.details.appFeeUsd,
       });
 
       return c.json({
@@ -276,7 +285,7 @@ export function fundRoutes(deps: FundDeps): Hono {
       });
     } catch (err) {
       /* Logged for us, summarised for them: Relay's errors are not user copy. */
-      console.error("fund: could not build a wallet swap", err);
+      log.error({ err }, "could not build a wallet swap");
       return c.json(fail("fund_unavailable", "Could not prepare that deposit. Please try again."), 503);
     }
   });

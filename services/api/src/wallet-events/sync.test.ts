@@ -3,7 +3,7 @@ import { eq } from "drizzle-orm";
 import type { ChainHistory, SignatureRef, TransactionDetail } from "@mercury/chain";
 import { USDC_MINT } from "@mercury/chain";
 import { testDb } from "../db/testing.js";
-import { activities, users, walletStreams, wallets } from "../db/schema.js";
+import { activities, notifications, users, walletStreams, wallets } from "../db/schema.js";
 import { syncAllWalletEvents } from "./sync.js";
 
 const KAMINO = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
@@ -45,6 +45,49 @@ const node = (signaturesByAddress: Record<string, readonly SignatureRef[]>): Cha
 });
 
 describe("syncAllWalletEvents", () => {
+  describe("the inbox", () => {
+    /** Both streams behind the deposit, as in "writes a deposit once". */
+    const behind = async () => {
+      const { db, userId } = await seed();
+      const [wallet] = await db.select().from(wallets).where(eq(wallets.address, WALLET));
+      await db.insert(walletStreams).values([
+        { walletId: wallet!.id, address: WALLET, cursor: "older" },
+        { walletId: wallet!.id, address: USDC_ACCOUNT, cursor: "older" },
+      ]);
+      const history: ChainHistory = {
+        tokenAccountsFor: () => Promise.resolve([USDC_ACCOUNT]),
+        signatures: (address) => Promise.resolve(address === USDC_ACCOUNT ? [ref] : []),
+        transaction: () => Promise.resolve(deposit),
+      };
+      return { db, userId, history };
+    };
+    const landed = new Date(1_790_573_221 * 1000);
+    const after = (ms: number) => () => new Date(landed.getTime() + ms);
+
+    it("tells the owner about money that just arrived, once", async () => {
+      const { db, userId, history } = await behind();
+      await syncAllWalletEvents(db, { history, lendingProgram: KAMINO, now: after(60_000) });
+
+      const told = await db.select().from(notifications).where(eq(notifications.userId, userId));
+      const [row] = await db.select().from(activities).where(eq(activities.userId, userId));
+      expect(told).toHaveLength(1);
+      expect(told[0]!.kind).toBe("money_in");
+      expect(told[0]!.activityId).toBe(row!.id);
+
+      await db.update(walletStreams).set({ cursor: "older" });
+      await syncAllWalletEvents(db, { history, lendingProgram: KAMINO, now: after(90_000) });
+      expect(await db.select().from(notifications)).toHaveLength(1);
+    });
+
+    /* A backfilled stream brings old history, and old history is not news. */
+    it("records but does not tell about money that arrived more than a day ago", async () => {
+      const { db, history } = await behind();
+      await syncAllWalletEvents(db, { history, lendingProgram: KAMINO, now: after(25 * 60 * 60_000) });
+
+      expect(await db.select().from(activities)).toHaveLength(1);
+      expect(await db.select().from(notifications)).toHaveLength(0);
+    });
+  });
   it("records where each stream is on first sight, and writes nothing", async () => {
     const { db } = await seed();
     const summary = await syncAllWalletEvents(db, {
@@ -100,6 +143,29 @@ describe("syncAllWalletEvents", () => {
     const rows = await db.select().from(activities).where(eq(activities.userId, userId));
     expect(rows).toHaveLength(1);
     expect(rows[0]!.txSignature).toBe(SIG);
+  });
+
+  /* Measured 23 October 2026: a token-account read every thirty seconds for each wallet with no cash yet. */
+  it("asks for a USDC account on the first pass, then only once the wallet's own address has moved", async () => {
+    const { db } = await seed();
+    let lookups = 0;
+    let moved = false;
+    const history: ChainHistory = {
+      tokenAccountsFor: () => {
+        lookups += 1;
+        return Promise.resolve(moved ? [USDC_ACCOUNT] : []);
+      },
+      signatures: (addr) => Promise.resolve(moved && (addr === WALLET || addr === USDC_ACCOUNT) ? [ref] : []),
+      transaction: (signature) => Promise.resolve(signature === SIG ? deposit : null),
+    };
+    for (let i = 0; i < 3; i++) await syncAllWalletEvents(db, { history, lendingProgram: KAMINO });
+    expect(lookups).toBe(1);
+
+    // The deposit that opens the account names the wallet, so its own stream moves with it.
+    moved = true;
+    const pass = await syncAllWalletEvents(db, { history, lendingProgram: KAMINO });
+    expect(lookups).toBe(2);
+    expect(pass.written).toBe(1);
   });
 
   it("writes a deposit once, and writes nothing at all on a second pass", async () => {
@@ -277,6 +343,79 @@ describe("syncAllWalletEvents", () => {
       .from(walletStreams)
       .where(eq(walletStreams.address, USDC_ACCOUNT));
     expect(ataAfterSecond[0]!.cursor).toBe(SIG_U);
+  });
+
+  describe("which wallets a pass reads", () => {
+    const OTHER = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PQfuzkt";
+
+    /** Two primary wallets, neither with anything on chain. */
+    const two = async () => {
+      const db = await testDb();
+      for (const [i, address] of [WALLET, OTHER].entries()) {
+        const [user] = await db
+          .insert(users)
+          .values({ privyUserId: `did:privy:u${i}` })
+          .returning();
+        await db.insert(wallets).values({ userId: user!.id, address, kind: "privy_embedded" });
+      }
+      return db;
+    };
+
+    const quiet = (asked: string[]): ChainHistory => ({
+      tokenAccountsFor: () => Promise.resolve([]),
+      signatures: (address) => {
+        asked.push(address);
+        return Promise.resolve([]);
+      },
+      transaction: () => Promise.resolve(null),
+    });
+
+    it("reads only the wallets that are due, and says which it read", async () => {
+      const db = await two();
+      const asked: string[] = [];
+      const read: string[] = [];
+
+      const summary = await syncAllWalletEvents(
+        db,
+        { history: quiet(asked), lendingProgram: KAMINO },
+        { due: (address) => address === OTHER, read: (address) => void read.push(address) },
+      );
+
+      expect(asked).toEqual([OTHER]);
+      expect(read).toEqual([OTHER]);
+      // `wallets` counts the pass's work, not everyone on the books.
+      expect(summary.wallets).toBe(1);
+    });
+
+    it("says a wallet was read even when reading it failed, so it is tried again", async () => {
+      const db = await two();
+      const read: string[] = [];
+
+      const summary = await syncAllWalletEvents(
+        db,
+        {
+          history: {
+            tokenAccountsFor: () => Promise.resolve([]),
+            signatures: () => Promise.reject(new Error("the node said no")),
+            transaction: () => Promise.resolve(null),
+          },
+          lendingProgram: KAMINO,
+        },
+        { read: (address) => void read.push(address) },
+      );
+
+      expect(summary.failed).toBe(2);
+      expect(read.sort()).toEqual([OTHER, WALLET].sort());
+    });
+
+    it("reads every wallet when nothing says otherwise", async () => {
+      const db = await two();
+      const asked: string[] = [];
+
+      await syncAllWalletEvents(db, { history: quiet(asked), lendingProgram: KAMINO });
+
+      expect(asked.sort()).toEqual([OTHER, WALLET].sort());
+    });
   });
 
   it("leaves the cursor alone when a transaction cannot be fetched, so nothing is stepped over", async () => {

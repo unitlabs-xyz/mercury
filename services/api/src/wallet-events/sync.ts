@@ -1,4 +1,5 @@
 import { and, eq } from "drizzle-orm";
+import { logger } from "../log/index.js";
 import { USDC_MINT, type ChainHistory, type SignatureRef } from "@mercury/chain";
 import type { Db } from "../db/client.js";
 import {
@@ -12,7 +13,10 @@ import { movementsIn, type Movement } from "./movements.js";
 import { walkStream } from "./walk.js";
 import { reconcileBasketExits } from "../baskets/glider/reconcile.js";
 import { reconcileFundingDeposits } from "../funding/enrich.js";
+import { notifyFor } from "../notify/inbox.js";
 import type { BasketOperation } from "@mercury/types";
+
+const log = logger("wallet-events");
 
 export interface WalletEventsDeps {
   readonly history: ChainHistory;
@@ -35,6 +39,8 @@ export interface WalletEventsDeps {
    * walk itself does not have to care. See funding/enrich.ts.
    */
   readonly fundingDeposits?: boolean;
+  /** The clock, for tests. A pass's "now" decides which money is news. */
+  readonly now?: () => Date;
 }
 
 export interface EventsSummary {
@@ -52,6 +58,24 @@ interface Advance {
   readonly address: string;
   readonly cursor: string;
 }
+
+/** How often a wallet with no USDC account is asked for one anyway. See `syncWallet`. */
+const LOOKUP_EVERY_MS = 10 * 60_000;
+
+/**
+ * How old a movement can be and still be news. A known wallet's new token
+ * stream is backfilled (see `shouldBackfill`), and its history is recorded but
+ * not announced: a deposit from last month is not something that just happened.
+ */
+const NEWS_WITHIN_MS = 24 * 60 * 60_000;
+
+/** When each wallet was last asked for its USDC account, by wallet id. This process only. */
+const lookedUp = new Map<string, number>();
+
+const lookupDue = (walletId: string): boolean => {
+  const at = lookedUp.get(walletId);
+  return at === undefined || Date.now() - at >= LOOKUP_EVERY_MS;
+};
 
 /**
  * One wallet's pass over both its streams.
@@ -92,21 +116,6 @@ async function syncWallet(
   // stream is walked.
   const walletKnownBefore = existing.some((r) => r.address === address);
 
-  const hasTokenStream = [...byAddress.keys()].some((a) => a !== address);
-  if (!hasTokenStream) {
-    // Re-run every pass until the account exists, then stored: once
-    // discovered the address never changes. Nothing before that account
-    // existed is missed — there was nothing to find — but anything that lands
-    // between its creation and its discovery here is not caught by the
-    // wallet's own stream, which is why a stream discovered on an
-    // already-known wallet gets backfilled below rather than baselined.
-    for (const account of await deps.history.tokenAccountsFor(address, USDC_MINT)) {
-      if (byAddress.has(account)) continue;
-      await db.insert(walletStreams).values({ walletId, address: account }).onConflictDoNothing();
-      byAddress.set(account, { walletId, address: account, cursor: null, checkedAt: null });
-    }
-  }
-
   // A token stream with no cursor, on a wallet that already existed before
   // this pass, can only be a stream discovered after the wallet became known:
   // on the wallet's very first pass every stream starts with a null cursor,
@@ -115,11 +124,8 @@ async function syncWallet(
   const shouldBackfill = (s: { address: string; cursor: string | null }): boolean =>
     s.address !== address && s.cursor === null && walletKnownBefore;
 
-  const found = new Map<string, SignatureRef>();
-  const advances: Advance[] = [];
-
-  for (const stream of byAddress.values()) {
-    const walk = await walkStream(deps.history, stream.address, stream.cursor, {
+  const walkOf = (stream: { address: string; cursor: string | null }) =>
+    walkStream(deps.history, stream.address, stream.cursor, {
       backfill: shouldBackfill(stream),
       // Identifies the stream in a page-cap error without the address itself
       // — never the address, never logged. Not "its USDC stream": §9 expects
@@ -127,6 +133,40 @@ async function syncWallet(
       // than a migration, and it would not be USDC.
       label: stream.address === address ? "the wallet's own stream" : "a token stream",
     });
+
+  // The wallet's own stream first: whether it moved is what says a USDC
+  // account may have appeared.
+  const own = byAddress.get(address)!;
+  const ownWalk = await walkOf(own);
+  const ownMoved = ownWalk.newestSignature !== null && ownWalk.newestSignature !== own.cursor;
+
+  const hasTokenStream = [...byAddress.keys()].some((a) => a !== address);
+  if (!hasTokenStream && (!walletKnownBefore || ownMoved || lookupDue(walletId))) {
+    // Stored once found: once discovered the address never changes. Nothing
+    // before that account existed is missed — there was nothing to find — but
+    // anything that lands between its creation and its discovery here is not
+    // caught by the wallet's own stream, which is why a stream discovered on
+    // an already-known wallet gets backfilled below rather than baselined.
+    //
+    // Asked on the wallet's first pass, when its own address has moved, and
+    // every ten minutes. The transaction that opens an associated account
+    // names its owner, so the wallet's own stream moves with it; the ten
+    // minutes are for an account opened some other way. Asked every pass, it
+    // was a token-account read every thirty seconds for each wallet with no
+    // cash yet (23 October 2026).
+    lookedUp.set(walletId, Date.now());
+    for (const account of await deps.history.tokenAccountsFor(address, USDC_MINT)) {
+      if (byAddress.has(account)) continue;
+      await db.insert(walletStreams).values({ walletId, address: account }).onConflictDoNothing();
+      byAddress.set(account, { walletId, address: account, cursor: null, checkedAt: null });
+    }
+  }
+
+  const found = new Map<string, SignatureRef>();
+  const advances: Advance[] = [];
+
+  for (const stream of byAddress.values()) {
+    const walk = stream.address === address ? ownWalk : await walkOf(stream);
     for (const sig of walk.signatures) found.set(sig.signature, sig);
     if (walk.newestSignature !== null) {
       advances.push({ address: stream.address, cursor: walk.newestSignature });
@@ -153,7 +193,7 @@ async function syncWallet(
   );
 
   const moved: Movement[] = [];
-  const now = new Date();
+  const now = deps.now?.() ?? new Date();
   for (const sig of ordered) {
     const tx = await deps.history.transaction(sig.signature);
     // Stopping costs a retry. Skipping would advance a cursor past a movement
@@ -191,8 +231,16 @@ async function syncWallet(
         .onConflictDoNothing({
           target: [activities.userId, activities.txSignature, activities.mint],
         })
-        .returning({ id: activities.id });
+        .returning({ id: activities.id, kind: activities.kind, occurredAt: activities.occurredAt });
       written = inserted.length;
+
+      await notifyFor(
+        tx,
+        userId,
+        inserted
+          .filter((r) => r.kind === "transfer_in" && now.getTime() - r.occurredAt.getTime() < NEWS_WITHIN_MS)
+          .map((r) => ({ activityId: r.id, kind: "money_in" as const })),
+      );
     }
 
     // Only now. A cursor that moved before its rows were committed would step
@@ -213,25 +261,47 @@ async function syncWallet(
   });
 }
 
+export interface EventsOptions {
+  /** Whether a wallet is read this pass. All of them when left out. See `jobs/pushed.ts`. */
+  readonly due?: (address: string) => boolean;
+  /** Told each wallet read, whether or not it could be. */
+  readonly read?: (address: string) => void;
+}
+
 /**
  * Turn every account's recent history into activity rows.
  *
  * One wallet failing does not stop the rest, as `position-sync` already does.
  * A wallet we cannot read is a wallet whose feed stays where it was — behind
  * but right — which is the correct answer when an upstream is down.
+ *
+ * Which wallets a pass reads is the caller's to decide, as it is for
+ * `position-sync`: a wallet the node has said something about, and otherwise
+ * one the sweep is due. `wallets` in the summary counts the pass's own work,
+ * so a quiet pass reports the handful it looked at rather than everyone on the
+ * books.
  */
-export async function syncAllWalletEvents(db: Db, deps: WalletEventsDeps): Promise<EventsSummary> {
-  const rows = await db
+export async function syncAllWalletEvents(
+  db: Db,
+  deps: WalletEventsDeps,
+  opts: EventsOptions = {},
+): Promise<EventsSummary> {
+  const all = await db
     .select({ userId: users.id, walletId: wallets.id, address: wallets.address })
     .from(wallets)
     .innerJoin(users, eq(users.id, wallets.userId))
     .where(eq(wallets.isPrimary, true));
+  const rows = opts.due === undefined ? all : all.filter((r) => opts.due!(r.address));
 
   let checked = 0;
   let failed = 0;
   let written = 0;
 
   for (const row of rows) {
+    /* Before the pass, not after it: a wallet whose read failed has still been
+       read, and marking it either way is what stops a wallet the node keeps
+       refusing from being retried every pass for ever. */
+    opts.read?.(row.address);
     try {
       written += await syncWallet(db, deps, row.userId, row.walletId, row.address);
       checked += 1;
@@ -239,7 +309,7 @@ export async function syncAllWalletEvents(db: Db, deps: WalletEventsDeps): Promi
       failed += 1;
       // The user, never the address: an address in a log is a person's
       // holdings in a log.
-      console.error(`wallet-events: wallet for user ${row.userId} failed`, error);
+      log.error({ userId: row.userId, err: error }, "wallet pass failed");
     }
   }
 
@@ -249,7 +319,7 @@ export async function syncAllWalletEvents(db: Db, deps: WalletEventsDeps): Promi
          reconciler failing must not fail the pass, as below. */
       written += await reconcileFundingDeposits(db);
     } catch (error) {
-      console.error("funding-deposit reconciliation pass failed", error);
+      log.error({ err: error }, "funding-deposit reconciliation pass failed");
     }
   }
 
@@ -261,7 +331,7 @@ export async function syncAllWalletEvents(db: Db, deps: WalletEventsDeps): Promi
       });
       written += exits.recorded;
     } catch (error) {
-      console.error("basket-exit reconciliation pass failed", error);
+      log.error({ err: error }, "basket-exit reconciliation pass failed");
     }
   }
 

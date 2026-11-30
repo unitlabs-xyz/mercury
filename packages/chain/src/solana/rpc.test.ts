@@ -51,11 +51,6 @@ interface RpcRequest {
  * A node answers each program separately, and a mint belongs to exactly one of
  * them. The fixture holds all three accounts, so the fake splits it the way a
  * real node would rather than serving the whole list to both calls.
- *
- * It answers a batch as a real node does: an array in, an array out, each
- * entry carrying back the id it was asked under. The two programs now arrive
- * in one request, so a fake that read the whole body for a program name would
- * hand both calls the same answer.
  */
 const byProgram = (accounts = rpcTokenAccounts.result.value) => {
   const programIn = (req: RpcRequest): string => {
@@ -93,12 +88,54 @@ describe("SolanaRpc.tokenBalances", () => {
     const node = nodeServing();
     const rpc = new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch });
     await rpc.tokenBalances(FIXTURE_OWNER);
-    // One request, both programs: the two calls are issued together, so they
-    // travel together. Asking twice is what the rate limit used to refuse.
-    expect(node.calls.length).toBe(1);
-    expect(node.calls[0]).toContain(SPL);
-    expect(node.calls[0]).toContain(TOKEN_2022);
-    expect(node.calls[0]).toContain(FIXTURE_OWNER);
+    // One call per program, each a plain request.
+    expect(node.calls.length).toBe(2);
+    expect(node.calls.join()).toContain(SPL);
+    expect(node.calls.join()).toContain(TOKEN_2022);
+    expect(node.calls.every((c) => c.includes(FIXTURE_OWNER))).toBe(true);
+  });
+
+  /*
+   * The routes the app polls together read one wallet each: a portfolio, a
+   * money and an Earn request a moment apart. Measured 23 October 2026: two
+   * token-program reads each, every ten seconds, per open tab.
+   */
+  it("reuses a wallet's balances for `balancesTtlMs`, and reads afresh once forgotten", async () => {
+    const node = nodeServing();
+    let now = 0;
+    const rpc = new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch, now: () => now, balancesTtlMs: 2_000 });
+    await rpc.tokenBalances(FIXTURE_OWNER);
+    now = 1_999;
+    await rpc.tokenBalances(FIXTURE_OWNER);
+    expect(node.calls.length).toBe(2);
+    // Another commitment is another read.
+    await rpc.tokenBalances(FIXTURE_OWNER, "finalized");
+    expect(node.calls.length).toBe(4);
+    // We sent something for the wallet: what was kept is out of date.
+    rpc.forgetBalances(FIXTURE_OWNER);
+    await rpc.tokenBalances(FIXTURE_OWNER);
+    expect(node.calls.length).toBe(6);
+    now = 10_000;
+    await rpc.tokenBalances(FIXTURE_OWNER);
+    expect(node.calls.length).toBe(8);
+  });
+
+  it("keeps nothing without `balancesTtlMs`, and never keeps a failed read", async () => {
+    const node = nodeServing();
+    const rpc = new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch });
+    await rpc.tokenBalances(FIXTURE_OWNER);
+    await rpc.tokenBalances(FIXTURE_OWNER);
+    expect(node.calls.length).toBe(4);
+
+    let fail = true;
+    const flaky = ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      fail
+        ? Promise.resolve(new Response("nope", { status: 400 }))
+        : node.doFetch(input, init)) as typeof fetch;
+    const cached = new SolanaRpc({ rpcUrl: RPC, fetch: flaky, balancesTtlMs: 60_000 });
+    await expect(cached.tokenBalances(FIXTURE_OWNER)).rejects.toThrow("400");
+    fail = false;
+    expect((await cached.tokenBalances(FIXTURE_OWNER)).length).toBeGreaterThan(0);
   });
 
   /* Nothing type-checks this: the config object is valid without a commitment,
@@ -106,8 +143,9 @@ describe("SolanaRpc.tokenBalances", () => {
   const commitmentsAsked = async (commitment?: Commitment): Promise<unknown[]> => {
     const node = nodeServing();
     await new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch }).tokenBalances(FIXTURE_OWNER, commitment);
-    const sent = JSON.parse(node.calls[0] ?? "[]") as RpcRequest[];
-    return sent.map((req) => (req.params?.[2] as { commitment?: unknown }).commitment);
+    return node.calls.map(
+      (c) => ((JSON.parse(c) as RpcRequest).params?.[2] as { commitment?: unknown }).commitment,
+    );
   };
 
   it("reads at confirmed by default, both programs", async () => {
@@ -161,8 +199,6 @@ describe("SolanaRpc.tokenBalances", () => {
   });
 
   it("throws when the node answers an error, rather than reporting an empty wallet", async () => {
-    // A node refusing a batch answers every entry, which is what this has to
-    // survive: the failure belongs to the call, not to the request around it.
     const erroring = ((_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       const sent: unknown = JSON.parse(String(init?.body));
       const error = { code: -32602, message: "bad params" };
@@ -434,8 +470,8 @@ describe("SolanaRpc.mintConfigs", () => {
 
     expect(found.size).toBe(150);
     expect(node.asked.map((a) => a.length)).toEqual([100, 50]);
-    // Issued together, so both chunks travel in one HTTP request.
-    expect(node.requests).toHaveLength(1);
+    // One call per chunk of a hundred: two, not a hundred and fifty.
+    expect(node.requests).toHaveLength(2);
   });
 
   it("agrees with reading the same mint on its own", async () => {
@@ -452,5 +488,75 @@ describe("SolanaRpc.mintConfigs", () => {
     expect(batched.get(NVDAX_MINT)!.multiplier.toFixed()).toBe(alone!.multiplier.toFixed());
     expect(batched.get(NVDAX_MINT)!.decimals).toBe(alone!.decimals);
     expect(batched.get(NVDAX_MINT)!.isPaused).toBe(alone!.isPaused);
+  });
+});
+
+/**
+ * A node that charges `rate` lamports a byte, on top of Solana's 128 bytes of
+ * overhead, and keeps every size it was asked about. Told to, it refuses its
+ * first answer the way a node refuses a call: an error entry under HTTP 200.
+ */
+const rentNode = (rate: number, refuseFirst = false) => {
+  const asked: number[] = [];
+  let refusing = refuseFirst;
+  const doFetch = ((_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const sent: unknown = JSON.parse(String(init?.body));
+    const reqs = (Array.isArray(sent) ? sent : [sent]) as RpcRequest[];
+    const replies = reqs.map((r, i) => {
+      const bytes = r.params?.[0] as number;
+      asked.push(bytes);
+      if (refusing) {
+        refusing = false;
+        return { jsonrpc: "2.0", id: r.id ?? i, error: { code: -32005, message: "node is behind" } };
+      }
+      return { jsonrpc: "2.0", id: r.id ?? i, result: (128 + bytes) * rate };
+    });
+    return Promise.resolve(
+      new Response(JSON.stringify(Array.isArray(sent) ? replies : replies[0]), {
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  }) as typeof fetch;
+  return { doFetch, asked };
+};
+
+describe("SolanaRpc.rentExemption", () => {
+  /* Mainnet's rate on 15 October 2026, and the size of a USDC account. */
+  it("asks the node what an account of that size has to hold", async () => {
+    const node = rentNode(5_080);
+    const rpc = new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch });
+    expect(await rpc.rentExemption(165)).toBe(1_488_440n);
+    expect(node.asked).toEqual([165]);
+  });
+
+  /* A quote asks on every keystroke; the rate moves only when a validator feature does. */
+  it("keeps a size's answer for an hour", async () => {
+    const node = rentNode(5_080);
+    let now = 0;
+    const rpc = new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch, now: () => now });
+    await rpc.rentExemption(165);
+    now = 59 * 60_000;
+    await rpc.rentExemption(165);
+    expect(node.asked).toEqual([165]);
+    now = 61 * 60_000;
+    await rpc.rentExemption(165);
+    expect(node.asked).toEqual([165, 165]);
+  });
+
+  it("keeps each size apart", async () => {
+    const node = rentNode(5_080);
+    const rpc = new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch });
+    expect(await rpc.rentExemption(0)).toBe(650_240n);
+    expect(await rpc.rentExemption(179)).toBe(1_559_560n);
+    expect(node.asked).toEqual([0, 179]);
+  });
+
+  /* Kept, a refusal would stand in for the rate for an hour. */
+  it("does not keep a failed answer", async () => {
+    const node = rentNode(5_080, true);
+    const rpc = new SolanaRpc({ rpcUrl: RPC, fetch: node.doFetch });
+    await expect(rpc.rentExemption(165)).rejects.toThrow("node is behind");
+    expect(await rpc.rentExemption(165)).toBe(1_488_440n);
+    expect(node.asked).toEqual([165, 165]);
   });
 });

@@ -4,6 +4,12 @@ import {
   jupiterAccess,
   parseJupiterKeys,
   SolanaRpc,
+  rotatingFetch,
+  rotation,
+  solanaSubscriptions,
+  subscriptionEndpoints,
+  type ChainSubscriptions,
+  type Rotation,
   USDC_MINT,
   type SupportedStocks,
   type ChainHistory,
@@ -34,11 +40,21 @@ import { createPrivyDirectory } from "./auth/identity.js";
 import { createPrivyVerifier } from "./auth/verifier.js";
 import { createDb, type Db } from "./db/client.js";
 import type { ActivityDeps } from "./routes/activity.js";
+import type { NotificationDeps } from "./routes/notifications.js";
 import type { BorrowDeps } from "./routes/borrow.js";
 import type { SendDeps } from "./routes/send.js";
 import { KaminoLending } from "./lending/kamino.js";
+import { KaminoEarn } from "./earn/kamino-vault.js";
+import { D, ZERO } from "@mercury/core";
+import { hasEarnHistory, pgEarnLedger } from "./earn/store.js";
+import { onlyIfUsed } from "./earn/gate.js";
+import { recordMove } from "./earn/record.js";
+import { earnSends } from "./earn/sends.js";
+import { earnBalance, earnDirectory, earnSummary, type EarnDirectory } from "./earn/directory.js";
+import { kaminoApi, type KaminoApi } from "./earn/kamino-api.js";
+import type { EarnDeps } from "./routes/earn.js";
 import { debtFrom } from "./lending/debt.js";
-import { recordLoanEvents } from "./lending/record.js";
+import { loanLedger, recordLoanEvents } from "./lending/record.js";
 import { pledgedByMint, withPledged } from "./lending/pledged.js";
 import { PgBasketAssetStore } from "./baskets/glider/asset-store.js";
 import { PgCustomBasketStore } from "./baskets/glider/custom-store.js";
@@ -49,7 +65,6 @@ import type { MoneyDeps } from "./routes/money.js";
 import type { FundDeps } from "./routes/fund.js";
 import type { PortfolioDeps } from "./routes/portfolio.js";
 import { pgOrderStore, type OrderStore } from "./orders/store.js";
-import { pgWaitlist, type WaitlistDeps } from "./routes/waitlist.js";
 import type { FeedbackDeps } from "./routes/feedback.js";
 import { loggingNotifier, resendNotifier } from "./notify/resend.js";
 import { settleOrder, tokenRefFor, type FillDeps } from "./orders/settle.js";
@@ -59,22 +74,29 @@ import {
   readFlows,
   readHoldings,
   readLatestDebt,
+  readLatestEarn,
   readSnapshots,
 } from "./portfolio/queries.js";
 import { basketReturnsReader, basketValueReader } from "./portfolio/baskets.js";
 import { readActivity } from "./portfolio/activity-queries.js";
+import { countUnread, markAllRead, markRead, readInbox } from "./notify/inbox-queries.js";
+import { readReceipt } from "./portfolio/receipt-queries.js";
 import type { ReconcileDeps } from "./portfolio/apply.js";
 import { BasketService } from "./baskets/core/service.js";
 import { GliderClient } from "./baskets/glider/client.js";
 import { JsonBasketStore } from "./baskets/glider/store.js";
 import { SolanaBasketFunding } from "./baskets/glider/funding.js";
 import type { BasketProvider } from "./baskets/core/deps.js";
+import { logger } from "./log/index.js";
+import { noteStrain } from "./jobs/strain.js";
 
 /** Pyth in front of the issuer's quote, or the issuer's quote alone. */
 const withFallback = (pythApiKey: string | undefined, issuer: ReferenceSource): ReferenceSource =>
   pythApiKey === undefined
     ? issuer
     : new FallbackReference(new PythReference({ apiKey: pythApiKey }), issuer);
+
+const log = logger("deps");
 
 export interface Deps {
   readonly registry: TokenRegistry;
@@ -93,6 +115,8 @@ export interface Deps {
   readonly history: ChainHistory;
   /** Kamino's xStocks market through the klend SDK: reads, and unsigned transactions. */
   readonly lending: LendingSource;
+  /** The Kamino Earn vaults idle cash can be lent through. */
+  readonly earn: EarnDirectory;
   /** Optional Glider capability shared by routes and the wallet-events exit reconciler. */
   readonly basketProvider?: BasketProvider;
 }
@@ -117,6 +141,15 @@ export interface Config {
   /** Optional. Program scans (Kamino's reserve lookup), if the main RPC plan refuses them. */
   readonly solanaScanRpcUrl?: string;
   /**
+   * Public endpoints the background jobs read through, taken in turn, so they
+   * stop spending the paid plan: `SOLANA_PUBLIC_RPC_URLS`, comma-separated.
+   * Unset, the keyless ones that serve the jobs (`PUBLIC_RPC_URLS`); set
+   * empty, the jobs use `solanaRpcUrl` as before. Everything a person waits on, every read on a screen and every
+   * transaction, keeps `solanaRpcUrl`, and so does a job's request that every
+   * public endpoint refuses.
+   */
+  readonly solanaPublicRpcUrls: readonly string[];
+  /**
    * Optional. Jupiter API keys, rotated one per request. Set, every Jupiter call
    * goes to the paid host (api.jup.ag) for its higher rate limits; empty, they
    * stay on the keyless free tier.
@@ -135,12 +168,35 @@ export interface Config {
   /**
    * Optional. The key that pays for sponsored transactions.
    *
-   * Absent, sponsorship is off and buyers pay their own network costs — which
-   * is the behaviour today, not a broken state. The send route falls back to
-   * requiring the buyer to be their own fee payer, so a deployment without a
-   * funded relayer still sells stock.
+   * Absent, sponsorship is off. Sends fall back to the sender paying their own
+   * network cost, but stock trades are refused: Mercury's fee is carried in
+   * the relayer's USDC transfer, and without one a trade would fill for free.
    */
   readonly relayerSecretKey?: string;
+  /**
+   * The Earn vault a person gets until they choose another. Defaults to
+   * Steakhouse USDC, the first of Mercury's picks (see `earn/catalog.ts`). It
+   * has to be on the list (`earn/directory.ts`); one that is not is passed over
+   * for the first vault that is.
+   */
+  readonly earnVault: string;
+  /**
+   * Mercury's own fee on a stock trade, in basis points of what the trade is
+   * worth: 50 is 0.5%. Charged in the same USDC transfer that repays the
+   * relayer, so it lands in the relayer's USDC account beside the network cost.
+   */
+  readonly tradingFeeBps: number;
+  /**
+   * Mercury's fee on a deposit Relay has to swap, in basis points of what is
+   * sent: 30 is 0.3%. Circle's own USDC is never charged. Relay takes it out of
+   * the deposit and holds it for us; see `depositFeeRecipient`.
+   */
+  readonly depositFeeBps: number;
+  /**
+   * Optional. The EVM address Relay credits deposit fees to, and the one that
+   * claims them. Absent, no deposit is charged, because there is nobody to pay.
+   */
+  readonly depositFeeRecipient?: string;
   /**
    * Hermes rejects Pyth's price endpoints without one, as of 26 August 2026.
    * Unset, the reference price is the issuer's quote inside Jupiter's
@@ -149,14 +205,6 @@ export interface Config {
    * rather than on dislocation.
    */
   readonly pythApiKey?: string;
-  /** Optional. The bearer token for `GET /admin/waitlist`; unset, that route is a 404. */
-  readonly waitlistAdminToken?: string;
-  /**
-   * Optional. The origin founding-card links are built on, once the landing
-   * domain proxies `/f/*` and `/waitlist/cards/*` here. Unset, each link uses
-   * the address the request came in on.
-   */
-  readonly waitlistPublicUrl?: string;
 }
 
 /**
@@ -193,8 +241,109 @@ const required = (env: NodeJS.ProcessEnv, key: string): string => {
   return value;
 };
 
+/** Half a percent, the rate the founders set on 15 October 2026. */
+const DEFAULT_TRADING_FEE_BPS = 50;
+
+/** 0.3% on a deposit Relay has to swap, the rate in the revenue deck of 14 October 2026. */
+const DEFAULT_DEPOSIT_FEE_BPS = 30;
+
+/*
+ * Whole basis points, below 100%, or the server does not start. "0.5" read as
+ * half a percent, or a typo, would otherwise charge every trade something
+ * nobody chose — and a fee is not a setting anyone checks by eye afterwards.
+ */
+const basisPoints = (env: NodeJS.ProcessEnv, key: string, fallback: number): number => {
+  const raw = env[key];
+  if (raw === undefined || raw.length === 0) return fallback;
+  const bps = Number(raw);
+  if (!Number.isInteger(bps) || bps < 0 || bps >= 10_000) {
+    throw new Error(`${key} must be whole basis points from 0 to 9999, got "${raw}"`);
+  }
+  return bps;
+};
+
+/*
+ * Relay pays app fees to an EVM address only, Solana deposits included. A
+ * Solana address here would be taken by nothing and found out at the claim.
+ */
+/**
+ * The free, keyless endpoints that answered every read the background jobs
+ * make, correctly, measured 22 October 2026 call by call.
+ *
+ * Left out, and why. PublicNode and Pocket answer a real transaction with
+ * `null`, and PublicNode a busy wallet's signatures with none: no history, and
+ * no error to say so, so the jobs would take it for "nothing happened". dRPC's
+ * free plan, Ankr, OnFinality, BlockPI, Tatum and the rest refused without a
+ * key, or did not answer. A new endpoint goes in only after a check against a
+ * wallet with history, not just a 200.
+ */
+const PUBLIC_RPC_URLS = ["https://api.mainnet-beta.solana.com", "https://public.rpc.solanavibestation.com"];
+
+/**
+ * Methods a public endpoint is known not to serve, so the rotation never asks
+ * it for them. Solana Vibe Station keeps only recent history: a signature
+ * cursor older than that is "Transaction … not found", and an older
+ * transaction is null (22 October 2026). History goes to Solana's own.
+ */
+const PUBLIC_RPC_SKIPS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["https://public.rpc.solanavibestation.com", new Set(["getSignaturesForAddress", "getTransaction"])],
+]);
+
+/**
+ * Requests a second across the public lane. Solana's endpoint documents forty
+ * of one method in ten seconds and refused well under that when measured: one
+ * transaction read in five at two a second, more at five (22 October 2026).
+ * Three a second turns a job's first pass after boot from a burst into a
+ * queue, and what is still refused falls back to the paid endpoint.
+ */
+const PUBLIC_RPC_PER_SECOND = 3;
+
+/**
+ * Requests a second the background jobs may send the paid endpoint, when every
+ * public one refuses. The routes read the same endpoint, and it is theirs
+ * first: unpaced, a job's eight workers arrived there at once (23 October
+ * 2026). Two a second is a sliver of any paid plan, and what it cannot carry
+ * waits for the job's next pass.
+ */
+const PAID_FALLBACK_PER_SECOND = 2;
+
+/**
+ * How long the routes reuse a wallet's token balances. The app polls money,
+ * portfolio and Earn together, each reading both token programs; two seconds
+ * is under its first refetch after a transaction (three seconds), and the send
+ * route forgets a wallet's balances as soon as it sends for it.
+ */
+const ROUTE_BALANCES_TTL_MS = 2_000;
+
+const publicRpcUrls = (env: NodeJS.ProcessEnv): readonly string[] => {
+  const raw = env["SOLANA_PUBLIC_RPC_URLS"];
+  if (raw === undefined) return PUBLIC_RPC_URLS;
+  const urls = raw
+    .split(",")
+    .map((u) => u.trim())
+    .filter((u) => u.length > 0);
+  for (const url of urls) {
+    if (!/^https:\/\/[^\s/]+/.test(url)) {
+      throw new Error(`SOLANA_PUBLIC_RPC_URLS: ${url} is not an https URL`);
+    }
+  }
+  return urls;
+};
+
+const evmAddress = (env: NodeJS.ProcessEnv, key: string): string | undefined => {
+  const raw = env[key];
+  if (raw === undefined || raw.length === 0) return undefined;
+  if (!/^0x[0-9a-fA-F]{40}$/.test(raw))
+    throw new Error(`${key} must be an EVM address (0x and 40 hex digits)`);
+  return raw;
+};
+
+/** Steakhouse Financial's USDC vault on Kamino Earn. */
+const STEAKHOUSE_USDC = "HDsayqAsDWy3QvANGqh2yNraqcD8Fnjgh73Mhb3WRS5E";
+
 export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const privyVerificationKey = env["PRIVY_VERIFICATION_KEY"];
+  const depositFeeRecipient = evmAddress(env, "DEPOSIT_FEE_RECIPIENT");
   return {
     databaseUrl: required(env, "DATABASE_URL"),
     privyAppId: required(env, "PRIVY_APP_ID"),
@@ -204,6 +353,7 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     feedbackTo: env["FEEDBACK_TO"] ?? "hello@trymercury.xyz",
     solanaRpcUrl: required(env, "SOLANA_RPC_URL"),
     ...(env["SOLANA_SCAN_RPC_URL"] ? { solanaScanRpcUrl: env["SOLANA_SCAN_RPC_URL"] } : {}),
+    solanaPublicRpcUrls: publicRpcUrls(env),
     /*
      * The singular name as well, because it is the one everybody reaches for
      * and a key set under it was discarded without a word: no error, no empty
@@ -214,11 +364,13 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     ...(env["RELAY_API_KEY"] ? { relayApiKey: env["RELAY_API_KEY"] } : {}),
     fundMinimumUsd: Number(env["FUND_MINIMUM_USD"] ?? 10),
     ...(env["RELAYER_SECRET_KEY"] ? { relayerSecretKey: env["RELAYER_SECRET_KEY"] } : {}),
+    earnVault: env["EARN_VAULT_ADDRESS"] || STEAKHOUSE_USDC,
+    tradingFeeBps: basisPoints(env, "TRADING_FEE_BPS", DEFAULT_TRADING_FEE_BPS),
+    depositFeeBps: basisPoints(env, "DEPOSIT_FEE_BPS", DEFAULT_DEPOSIT_FEE_BPS),
+    ...(depositFeeRecipient === undefined ? {} : { depositFeeRecipient }),
     ...(env["PYTH_API_KEY"] ? { pythApiKey: env["PYTH_API_KEY"] } : {}),
     // Spread rather than assign: exactOptionalPropertyTypes rejects undefined.
     ...(privyVerificationKey ? { privyVerificationKey } : {}),
-    ...(env["WAITLIST_ADMIN_TOKEN"] ? { waitlistAdminToken: env["WAITLIST_ADMIN_TOKEN"] } : {}),
-    ...(env["WAITLIST_PUBLIC_URL"] ? { waitlistPublicUrl: env["WAITLIST_PUBLIC_URL"] } : {}),
   };
 }
 
@@ -231,11 +383,12 @@ export async function syncConfiguredCatalog(config: Config): Promise<void> {
       store: new JsonBasketStore(config.databaseUrl),
     });
     const result = await service.sync();
-    console.log(
-      `Glider catalog: ${result.recorded} recorded, ${result.reused} reused, ${result.created} created`,
+    log.info(
+      { recorded: result.recorded, reused: result.reused, created: result.created },
+      "Glider strategies synced",
     );
   } catch (error: unknown) {
-    console.error("Glider catalog sync failed; other API features remain available:", error);
+    log.error({ err: error }, "Glider strategy sync failed; the rest of the API is unaffected");
   }
 }
 
@@ -273,7 +426,7 @@ export function buildDeps(config: Config): Deps {
   // One rotation shared by every Jupiter adapter, so the keys take turns across all of them.
   const jupiter = jupiterAccess(config.jupiterApiKeys) ?? {};
   const registry = new JupiterRegistry(jupiter);
-  const chain = new SolanaRpc({ rpcUrl: config.solanaRpcUrl });
+  const chain = new SolanaRpc({ rpcUrl: config.solanaRpcUrl, balancesTtlMs: ROUTE_BALANCES_TTL_MS });
   const market = new JupiterMarket({ registry, ...jupiter });
   // Built here rather than inline below, because the reference reads through it.
   const prices = new CachedPriceBoard(market, { windowMs: PRICE_WINDOW_MS });
@@ -314,11 +467,96 @@ export function buildDeps(config: Config): Deps {
     priceHistory: new YahooHistory(),
     chain,
     history: chain,
-    lending: new KaminoLending({
-      rpcUrl: config.solanaRpcUrl,
-      ...(config.solanaScanRpcUrl ? { scanRpcUrl: config.solanaScanRpcUrl } : {}),
-    }),
+    lending: lendingOver(config, chain),
+    earn: earnOver(config, chain, kaminoApi()),
     ...(basketProvider ? { basketProvider } : {}),
+  };
+}
+
+/** Kamino's xStocks market, read through `chain` for rent and over `lane` when given. */
+const lendingOver = (config: Config, chain: ChainReader, lane?: Rotation) =>
+  new KaminoLending({
+    rpcUrl: config.solanaRpcUrl,
+    ...(config.solanaScanRpcUrl ? { scanRpcUrl: config.solanaScanRpcUrl } : {}),
+    ...(lane === undefined ? {} : { rotation: lane }),
+    rent: chain,
+  });
+
+/** Kamino Earn's vaults, the same way. One Kamino API, so its caches are shared across lanes. */
+const earnOver = (config: Config, chain: ChainReader, api: KaminoApi, lane?: Rotation) =>
+  earnDirectory({
+    api,
+    usdcMint: USDC_MINT,
+    rpcUrl: config.solanaRpcUrl,
+    /*
+     * Vault shares are tokens like any other, so they come from the balances
+     * the rest of the page reads too, and the routes' copy of those is shared
+     * for two seconds. Read separately, `/v1/earn` asked the node for the same
+     * wallet's token accounts twice in one request.
+     */
+    shareBalances: async (wallet) =>
+      new Map((await chain.tokenBalances(wallet)).map((b) => [b.mint, D(b.rawAmount.toString())])),
+    ...(lane === undefined ? {} : { rotation: lane }),
+    defaultVault: config.earnVault,
+    make: (vault) =>
+      new KaminoEarn({
+        rpcUrl: config.solanaRpcUrl,
+        ...(config.solanaScanRpcUrl ? { scanRpcUrl: config.solanaScanRpcUrl } : {}),
+        ...(lane === undefined ? {} : { rotation: lane }),
+        vault,
+        usdcMint: USDC_MINT,
+        rent: chain,
+      }),
+  });
+
+/**
+ * The background jobs' own chain readers: `deps` with every RPC reader rebuilt
+ * over the public endpoints taken in turn (`Config.solanaPublicRpcUrls`), and
+ * everything else shared. The jobs read every wallet on a clock; on the paid
+ * plan, a deploy had them refused every call for its first minute. `lane` is
+ * what a job backs off on; null when the jobs stay on the paid endpoint.
+ *
+ * `subscriptions` is the same lane's sockets, and it is what lets the
+ * per-wallet jobs stop polling. It can only be the public lane: the paid
+ * endpoint answers `accountSubscribe` with "Method not found" (14 November
+ * 2026). Null when the jobs are on the paid endpoint, and a job given no
+ * subscriptions polls exactly as it did before.
+ */
+export function backgroundDeps(
+  deps: Deps,
+  config: Config,
+): {
+  readonly deps: Deps;
+  readonly lane: Rotation | null;
+  readonly subscriptions: ChainSubscriptions | null;
+} {
+  if (config.solanaPublicRpcUrls.length === 0) return { deps, lane: null, subscriptions: null };
+  // What every public endpoint refuses goes to the paid one, so the jobs do not fail it.
+  const lane = rotation(config.solanaPublicRpcUrls, {
+    skips: PUBLIC_RPC_SKIPS,
+    perSecond: PUBLIC_RPC_PER_SECOND,
+    fallback: config.solanaRpcUrl,
+    fallbackPerSecond: PAID_FALLBACK_PER_SECOND,
+    // The pass whose call it was backs off, not every job running at the time.
+    onStrain: noteStrain,
+  });
+  /*
+   * Two attempts, not four: the rotation has already asked every endpoint and
+   * the paid one before a call fails here, and each retry asks them all again.
+   * A read a job could not make waits for its next pass.
+   */
+  const chain = new SolanaRpc({ rpcUrl: lane.urls[0]!, fetch: rotatingFetch(lane), attempts: 2 });
+  return {
+    lane,
+    subscriptions: solanaSubscriptions({ endpoints: subscriptionEndpoints(config.solanaPublicRpcUrls) }),
+    deps: {
+      ...deps,
+      chain,
+      history: chain,
+      multipliers: new MintMultipliers({ chain }),
+      lending: lendingOver(config, chain, lane),
+      earn: earnOver(config, chain, deps.earn.api, lane),
+    },
   };
 }
 
@@ -341,11 +579,14 @@ export interface ReadDeps {
   readonly portfolio: PortfolioDeps;
   readonly money: MoneyDeps;
   readonly activity: ActivityDeps;
+  readonly notifications: NotificationDeps;
   readonly orders: OrderStore;
-  readonly waitlist: WaitlistDeps;
   readonly fills: FillDeps;
   readonly borrow: BorrowDeps;
+  readonly earn: EarnDeps;
   readonly send: SendDeps;
+  /** Mercury's fee on every stock trade, in basis points. See `Config.tradingFeeBps`. */
+  readonly tradingFeeBps: number;
   /** The in-app feedback button. Optional so a test app can leave it out. */
   readonly feedback?: FeedbackDeps;
   /**
@@ -384,11 +625,10 @@ export function buildReadDeps(
     | "databaseUrl"
     | "gliderApiKey"
     | "solanaRpcUrl"
-    | "waitlistAdminToken"
-    | "waitlistPublicUrl"
     | "resendApiKey"
     | "notifyFrom"
     | "feedbackTo"
+    | "tradingFeeBps"
   >,
   /** Built at boot, because loading a key is async and this is not. */
   relay?: SendDeps["relay"],
@@ -410,6 +650,16 @@ export function buildReadDeps(
     history: deps.history,
     ...(deps.basketProvider === undefined ? {} : { provider: deps.basketProvider }),
   });
+  const earnLedger = pgEarnLedger(db);
+  // Earn is read only for accounts that have used it; see `earn/gate.ts`.
+  const usedEarn = (wallet: string) => hasEarnHistory(db, wallet);
+  // The send path records each Earn move it sends, so the ledger does not hang on the app's confirm.
+  const earnMoves = earnSends((move) =>
+    recordMove(
+      { history: deps.history, ledger: earnLedger, directory: deps.earn, usdcMint: USDC_MINT },
+      move,
+    ),
+  );
   return {
     baskets,
     instruments: {
@@ -428,24 +678,47 @@ export function buildReadDeps(
       pledged: (wallet) => pledgedByMint(deps.lending, wallet),
       debt: (wallet) => debtFrom(deps.lending, wallet),
       lastKnownDebt: (userId) => readLatestDebt(db, userId),
+      lastKnownEarn: (userId) => readLatestEarn(db, userId),
       snapshots: (userId, from) => readSnapshots(db, userId, from),
       baskets: basketValue,
       basketReturns: basketReturnsReader(deps.basketProvider),
       flows: (userId, from) => readFlows(db, userId, from),
       basketMovements: (userId) => readBasketMovements(db, userId),
+      earn: onlyIfUsed(usedEarn, (wallet) => earnBalance(deps.earn, wallet), ZERO),
     },
-    money: { chain: deps.chain, credit: deps.credit, lending: deps.lending, usdcMint: USDC_MINT },
-    activity: { read: (userId, limit, cursor) => readActivity(db, userId, limit, cursor) },
+    money: {
+      chain: deps.chain,
+      credit: deps.credit,
+      lending: deps.lending,
+      earn: onlyIfUsed(usedEarn, (wallet) => earnSummary(deps.earn, wallet), { balance: ZERO, apy: null }),
+      usdcMint: USDC_MINT,
+    },
+    earn: {
+      directory: deps.earn,
+      api: deps.earn.api,
+      chain: deps.chain,
+      history: deps.history,
+      usdcMint: USDC_MINT,
+      ledger: earnLedger,
+      sends: earnMoves,
+      ...(relay === undefined ? {} : { relay: { relayer: relay.signer.address, builds: relay.builds } }),
+    },
+    activity: {
+      read: (userId, limit, cursor) => readActivity(db, userId, limit, cursor),
+      receipt: (userId, wallet, id) =>
+        readReceipt(db, userId, id, wallet, {
+          history: deps.history,
+          ...(relay === undefined ? {} : { relayer: relay.signer.address }),
+        }),
+    },
+    notifications: {
+      list: (userId) => readInbox(db, userId, new Date()),
+      unread: (userId) => countUnread(db, userId, new Date()),
+      read: (userId, id) => markRead(db, userId, id, new Date()),
+      readAll: (userId, upTo) => markAllRead(db, userId, upTo, new Date()),
+    },
     orders: pgOrderStore(db),
-    waitlist: pgWaitlist(db, config.waitlistAdminToken, undefined, {
-      // The welcome email, through the same provider as loan alerts. Without a
-      // key it is logged and not sent; the card still shows on the page.
-      notifier:
-        config.resendApiKey === undefined
-          ? loggingNotifier()
-          : resendNotifier({ apiKey: config.resendApiKey, from: config.notifyFrom }),
-      ...(config.waitlistPublicUrl ? { publicBase: config.waitlistPublicUrl } : {}),
-    }),
+    tradingFeeBps: config.tradingFeeBps,
     feedback: {
       to: config.feedbackTo,
       notifier:
@@ -461,14 +734,18 @@ export function buildReadDeps(
     borrow: {
       lending: deps.lending,
       chain: deps.chain,
+      prices: deps.prices,
       usdcMint: USDC_MINT,
       history: deps.history,
       record: (planned, input) => recordLoanEvents(db, planned, input),
+      ledger: (userId) => loanLedger(db, userId),
       ...(relay === undefined ? {} : { relay: { relayer: relay.signer.address, builds: relay.builds } }),
     },
     send: {
       rpcUrl: config.solanaRpcUrl,
       fees: { chain: deps.chain, prices: deps.prices },
+      accepted: earnMoves.accepted,
+      sent: (wallet) => deps.chain.forgetBalances?.(wallet),
       ...(relay === undefined ? {} : { relay }),
     },
   };

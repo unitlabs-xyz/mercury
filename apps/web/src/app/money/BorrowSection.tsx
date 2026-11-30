@@ -5,7 +5,7 @@ import type { Tab } from "../borrow/BorrowSheet";
 import { usePanels } from "../Panels";
 import { Button } from "../../ui/Button";
 import { GlideRows, InfoTip, MoveChip, StatusChip, type Tone } from "../../ui/ds";
-import { pct, usd } from "@mercury/view";
+import { ceilCents, interestText, monthlyInterestText, pct, usd } from "@mercury/view";
 import { Mark } from "../invest/shared";
 import { HeaderFigure } from "../portfolio/Summary";
 import { Skeleton } from "../portfolio/ui";
@@ -75,7 +75,7 @@ export const BorrowSection = () => {
               {b.locked ? "Repay to unlock" : "Borrow"}
             </Button>
             {b.collateral.some((r) => r.isStock && r.depositableTokens > 0) && (
-              <Button onClick={() => openSheet("pledge")}>Pledge more</Button>
+              <Button onClick={() => openSheet("pledge")}>Add collateral</Button>
             )}
             {b.debtUsd > 0 && !b.locked && <Button onClick={() => openSheet("repay")}>Repay</Button>}
             {b.collateralUsd > 0 && <Button onClick={() => openSheet("withdraw")}>Withdraw</Button>}
@@ -99,49 +99,44 @@ export const BorrowSection = () => {
         <>
           <div className="mt-[11px] rounded-lg bg-ds-panel px-5 py-5">
             <dl className="grid grid-cols-2 gap-x-6 gap-y-6 sm:grid-cols-4">
+              {/* What was lent, apart from the interest on it; the whole debt is what repaying it all takes. */}
               <HeaderFigure
                 size="md"
                 label="Borrowed"
-                value={usd(b.debtUsd)}
-                sub={`${pct(b.borrowApy * 100, 1)} a year, variable`}
+                value={usd(b.principalUsdc ?? b.owedUsdc)}
+                sub={b.owedUsdc > 0 ? `${usd(ceilCents(b.owedUsdc))} to repay in full` : "Nothing borrowed"}
               />
               <HeaderFigure
                 size="md"
                 label="Can still borrow"
                 value={usd(b.borrowableUsd)}
                 sub={
-                  b.borrowableUsd > b.borrowableNowUsd ? "Pledges stock as needed" : "Against what is pledged"
+                  b.borrowableUsd > b.borrowableNowUsd
+                    ? "Adds collateral as needed"
+                    : "Against current collateral"
                 }
               />
               <HeaderFigure
                 size="md"
-                label="Pledged"
+                label="Collateral"
                 value={usd(b.collateralUsd)}
                 sub="Still yours, still moving"
               />
+              {/*
+               * Interest in its own tile, where the margin-call distance was: a
+               * loan grows by it every slot, and nothing else on the card said so.
+               * The distance to a sale stays under the meter, and LoanAlert still
+               * warns as a loan nears a margin call.
+               */}
               <HeaderFigure
                 size="md"
-                label={
-                  b.health === "healthy" || b.health === "over_limit"
-                    ? "Margin call if it falls"
-                    : "Kamino sells if it falls"
-                }
-                value={
-                  b.debtUsd <= 0
-                    ? "—"
-                    : b.health === "healthy" || b.health === "over_limit"
-                      ? pctOf(b.dropToMarginCall)
-                      : pctOf(b.safeUntilDrop)
-                }
-                sub={b.debtUsd <= 0 ? "No loan" : `Kamino sells at ${pctOf(b.safeUntilDrop)} down`}
-                tone={
-                  b.debtUsd <= 0
-                    ? undefined
-                    : b.health === "margin_call" || b.health === "liquidation"
-                      ? "down"
-                      : b.health === "over_limit" || (b.dropToMarginCall ?? 1) < 0.1
-                        ? "warn"
-                        : "up"
+                label="Interest so far"
+                value={b.owedUsdc > 0 ? interestText(b.interestUsdc) : "—"}
+                // One line in a quarter of the card: with a loan, the month's estimate takes the room "variable" had.
+                sub={
+                  b.owedUsdc > 0
+                    ? `${pct(b.borrowApy * 100, 1)} a year · ${monthlyInterestText(b)}`
+                    : `${pct(b.borrowApy * 100, 1)} a year, variable`
                 }
               />
             </dl>
@@ -159,7 +154,7 @@ export const BorrowSection = () => {
                   className={`grid ${COLS} px-4 pt-[10px] pb-[5px] text-[12px] leading-none text-ds-muted`}
                 >
                   <span>Stock</span>
-                  <span className="text-right">Pledged</span>
+                  <span className="text-right">Collateral</span>
                   <span className="text-right">Today</span>
                   <span className="text-right">Price · sold at</span>
                   <span className="text-right">Room to fall</span>
@@ -221,10 +216,10 @@ const Line = ({
           <span className="shrink-0">
             {r.depositedTokens > 0 ? (
               <span className="inline-flex h-[17px] items-center rounded bg-ds-act-buy-bg px-1.5 text-[10px] leading-none text-ds-act-buy">
-                Pledged
+                Collateral
               </span>
             ) : (
-              <StatusChip tone="neutral">Not pledged</StatusChip>
+              <StatusChip tone="neutral">Not used</StatusChip>
             )}
           </span>
         </p>

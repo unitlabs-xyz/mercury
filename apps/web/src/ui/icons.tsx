@@ -37,10 +37,28 @@ export const Glass = () => (
   </svg>
 );
 
+/** Two arrows, up and down: flip between two ways of reading the same figure. */
+export const Flip = (p: Icon) => (
+  <svg {...base} {...p}>
+    <path d="M8 4v16" />
+    <path d="M4 8l4-4 4 4" />
+    <path d="M16 20V4" />
+    <path d="M20 16l-4 4-4-4" />
+  </svg>
+);
+
 export const ArrowRight = (p: Icon) => (
   <svg {...base} {...p}>
     <path d="M5 12h14" />
     <path d="M13 6l6 6-6 6" />
+  </svg>
+);
+
+/** Leaves the app: a link out to an explorer. */
+export const ArrowUpRight = (p: Icon) => (
+  <svg {...base} {...p}>
+    <path d="M7 17L17 7" />
+    <path d="M8 7h9v9" />
   </svg>
 );
 

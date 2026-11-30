@@ -152,8 +152,71 @@
     {
       "idx": 21,
       "version": "7",
-      "when": 1791980711030,
-      "tag": "0021_custom_baskets",
+      "when": 1792043685376,
+      "tag": "0021_order_mercury_fee",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1792046593081,
+      "tag": "0022_funding_intent_mercury_fee",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1792065604187,
+      "tag": "0023_admin_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1792250897787,
+      "tag": "0024_activity_copy",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1792377749363,
+      "tag": "0025_disposal",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1792377755844,
+      "tag": "0026_disposal_backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1792554860727,
+      "tag": "0027_earn",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1792648789388,
+      "tag": "0028_earn_consent",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1793083368580,
+      "tag": "0029_notifications",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1796020028780,
+      "tag": "0030_custom_baskets",
       "breakpoints": true
     }
   ]

@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
+import { httpInstrumentationMiddleware } from "@hono/otel";
 import { D, DEFAULT_POLICY, toWire } from "@mercury/core";
 import { ConfirmOrderRequest, CreateOrderRequest, type ErrorCode } from "@mercury/types";
 import type { Deps } from "./deps.js";
@@ -8,19 +9,23 @@ import { gateExecution } from "./orders/gate.js";
 import { planFill } from "./orders/fill.js";
 import { decisionToWire } from "./serialize.js";
 import { NO_FEE, quoteFee } from "./relay/quote.js";
+import { tradeCharge, type TradeCharge } from "./relay/fee.js";
 import { buildSponsored } from "./relay/build.js";
-import { rpcLookupTables } from "./relay/lookups.js";
+import { cachedLookupTables, rpcLookupTables } from "./relay/lookups.js";
 import { createSolanaRpc } from "@solana/kit";
 import { USDC_MINT } from "@mercury/chain";
 import { requireAuth, type AuthDeps } from "./auth/middleware.js";
+import { requestId } from "./telemetry/request-id.js";
+import { logger } from "./log/index.js";
 import type { ReadDeps } from "./deps.js";
 import { activityRoutes } from "./routes/activity.js";
+import { notificationRoutes } from "./routes/notifications.js";
 import { borrowRoutes } from "./routes/borrow.js";
+import { earnRoutes } from "./routes/earn.js";
 import { sendRoutes } from "./routes/send.js";
 import { instrumentRoutes } from "./routes/instruments.js";
 import { moneyRoutes } from "./routes/money.js";
 import { portfolioRoutes } from "./routes/portfolio.js";
-import { waitlistRoutes } from "./routes/waitlist.js";
 import { feedbackRoutes } from "./routes/feedback.js";
 import { basketRoutes } from "./routes/basket.js";
 import { fundRoutes } from "./routes/fund.js";
@@ -68,6 +73,19 @@ const acceptedImpact = (shown: ReturnType<typeof decisionToWire>) =>
 /** For a refusal that has to name a figure. */
 const asUsd = (d: ReturnType<typeof D>) => `$${d.toFixed(2)}`;
 
+/*
+ * `usdc` stays the whole charge, as it was when the network was all there was
+ * to pay: a ticket already built takes it off the amount, so one that has not
+ * learnt the breakdown still shows what actually lands.
+ */
+const chargeToWire = (charge: TradeCharge) => ({
+  usdc: charge.usdc.toString(),
+  lamports: charge.lamports,
+  network: charge.network.toString(),
+  mercury: charge.mercury.toString(),
+  mercuryBps: charge.mercuryBps,
+});
+
 const NOT_READY = fail(
   "not_implemented",
   "Market data is not wired up yet. See subsystem 2 of the backend spec.",
@@ -78,10 +96,55 @@ const NOT_READY = fail(
  * lifts them out of the browser, and evaluating it at boot would stop the auth
  * path from running at all. The routes that need it answer 503 instead.
  */
+/**
+ * The order path's logger.
+ *
+ * At the boundary rather than inside the decision functions, deliberately.
+ * `gateExecution`, `planFill` and `priceOrder` are pure — inputs to a verdict,
+ * no I/O, tested as tables of fixtures — and logging inside them would mean
+ * threading a logger through every signature to produce lines with no request
+ * context anyway. Here, the request, the user and the verdict are all in scope,
+ * so one line carries the whole decision.
+ *
+ * This is the line that answers "why was my order refused", which until now
+ * had no answer anywhere: the whole of `orders/` logged nothing.
+ */
+const orderLog = logger("orders");
+
+/**
+ * The HTTP boundary's logger.
+ *
+ * Separate from `orders` so that "every failed request" and "every refused
+ * order" are different queries. `route` is the pattern and not the path, for
+ * the same reason the span carries the pattern: a field per ticker is a field
+ * nobody can group by.
+ */
+const httpLog = logger("http");
+
 export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
   const app = new Hono();
   /* One client for the routes that talk to the chain directly. */
   const rpc = createSolanaRpc(read.send.rpcUrl);
+  const lookupTables = cachedLookupTables(rpcLookupTables(rpc));
+  /*
+   * Above cors(), both of them, so a request CORS turns away is still a
+   * request that was counted and traced. A rejected preflight is exactly the
+   * kind of failure that otherwise reaches us as "the app is broken" with
+   * nothing in the logs.
+   *
+   * @hono/otel's default `http.route` is the Hono route pattern, which is what
+   * this needs: `/v1/invest/:ticker` and never `/v1/invest/AAPL`. The second
+   * would make every ticker its own time series, and the error-rate graph
+   * unreadable by the time anybody needed it.
+   *
+   * Header capture is left off. It is opt-in in the library, and switching it
+   * on would be a standing invitation to record an Authorization header.
+   *
+   * Both are no-ops when telemetry is unconfigured: the middleware asks for a
+   * tracer and gets the API's no-op one.
+   */
+  app.use("*", httpInstrumentationMiddleware({ serviceName: "mercury-api" }));
+  app.use("*", requestId());
   app.use("*", cors());
 
   // Public, so the app can say "dry run" before anyone signs anything.
@@ -92,8 +155,12 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
   // of the auth middleware, which only guards the routes after it.
   app.route("/", instrumentRoutes(read.instruments));
 
-  // The landing page's signup form. Public to write, token-guarded to read.
-  app.route("/", waitlistRoutes(read.waitlist));
+  /*
+   * The waitlist's share links. The waitlist is gone, but people posted their
+   * founding cards on X, and those posts still point here: each is sent on to
+   * the site rather than to a 404. See docs/archive/waitlist.
+   */
+  app.get("/f/:slug", (c) => c.redirect("https://trymercury.xyz", 301));
 
   // The in-app feedback button. Public: signing in may be the thing that broke.
   if (read.feedback) app.route("/", feedbackRoutes(read.feedback));
@@ -111,8 +178,25 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
 
   app.onError((err, c) => {
     if (err.message.startsWith("buildDeps:")) return c.json(NOT_READY, 503);
-    console.error(err);
-    return c.json(fail("internal", "Something went wrong."), 500);
+    /*
+     * The Solana node turning us away for going too fast. Not a bug and not the
+     * person's doing: it passes in seconds, and saying so beats a bare 500.
+     */
+    if ((err as { context?: { statusCode?: unknown } }).context?.statusCode === 429) {
+      httpLog.warn({ method: c.req.method, route: c.req.routePath }, "the Solana node rate-limited us");
+      return c.json(fail("rate_limited", "The network is busy. Try again in a few seconds."), 503);
+    }
+    /*
+     * The id in the log line and in the body, so the sentence somebody reads
+     * on screen and the line an engineer greps for name the same request.
+     *
+     * `?? "unknown"` because an error thrown before the middleware ran — in
+     * routing itself, say — has no id, and a crash inside the error handler
+     * answers nothing at all.
+     */
+    const id = (c.get("requestId") as string | undefined) ?? "unknown";
+    httpLog.error({ requestId: id, method: c.req.method, route: c.req.routePath, err }, "request failed");
+    return c.json({ ...fail("internal", "Something went wrong."), requestId: id }, 500);
   });
 
   /** Who is calling, and which wallet is theirs. The first authenticated route. */
@@ -121,7 +205,9 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
   app.route("/", moneyRoutes(read.money));
   app.route("/", basketRoutes(read.baskets));
   app.route("/", activityRoutes(read.activity));
+  app.route("/", notificationRoutes(read.notifications));
   app.route("/", borrowRoutes(read.borrow));
+  app.route("/", earnRoutes(read.earn));
   app.route("/", sendRoutes(read.send));
   /* Absent when Relay or the treasury is not configured, so the routes 404 and
      the interface hides the method rather than offering one that cannot work. */
@@ -173,7 +259,7 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
      * wrapper wins. So the fee is quoted beside the price rather than after it.
      */
     if (parsed.data.side === "sell") {
-      const [decision, fee] = await Promise.all([
+      const [decision, network] = await Promise.all([
         priceOrder(market(), req),
         sponsored
           ? quoteFee(
@@ -191,13 +277,15 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
         wire.kind === "refuse" || wire.best.pricePerShare === null || wire.best.filledShares === null
           ? D(0)
           : D(wire.best.pricePerShare).mul(D(wire.best.filledShares));
+      /* On what the shares fetch: the figure the ticket shows as their worth. */
+      const charge = tradeCharge(network, gross, read.tradingFeeBps);
 
       return c.json({
         decision: wire,
-        fee: { usdc: fee.usdc.toString(), lamports: fee.lamports },
+        fee: chargeToWire(charge),
         investable: null,
-        /* What lands in the wallet, once the network has been paid. */
-        proceeds: gross.sub(fee.usdc).toString(),
+        /* What lands in the wallet, once the network and Mercury have been paid. */
+        proceeds: gross.sub(charge.usdc).toString(),
       });
     }
 
@@ -209,33 +297,37 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
     const probe = await priceOrder(market(), req);
     if (probe === null) return c.json(fail("not_found", "Unknown instrument."), 404);
 
-    const fee =
+    const network =
       !sponsored || probe.kind === "refuse"
         ? NO_FEE
         : await quoteFee(
             { chain: market().chain, prices: market().prices },
             { owner: wallet, receivingMint: probe.best.mint },
           );
+    /* On what the buyer pays: the amount they typed, before anything comes out of it. */
+    const charge = tradeCharge(network, D(parsed.data.amount), read.tradingFeeBps);
 
     /*
      * The decision shown is the one for the swap that will actually happen.
      * Quoting the gross here and swapping the net would put a share count on
-     * screen that the fill cannot deliver.
+     * screen that the fill cannot deliver. A refusal is not re-priced: it is
+     * refused whatever it is quoted for.
      */
-    const decision = fee.usdc.lte(0)
-      ? probe
-      : await priceOrder(market(), {
-          ...req,
-          amount: D(parsed.data.amount).sub(fee.usdc).toFixed(),
-          feeUsdc: fee.usdc.toFixed(),
-        });
+    const decision =
+      probe.kind === "refuse" || charge.usdc.lte(0)
+        ? probe
+        : await priceOrder(market(), {
+            ...req,
+            amount: D(parsed.data.amount).sub(charge.usdc).toFixed(),
+            feeUsdc: charge.usdc.toFixed(),
+          });
     if (decision === null) return c.json(fail("not_found", "Unknown instrument."), 404);
 
     return c.json({
       decision: decisionToWire(decision),
-      fee: { usdc: fee.usdc.toString(), lamports: fee.lamports },
-      /* What the swap is actually for, once the network has been paid. */
-      investable: D(parsed.data.amount).sub(fee.usdc).toString(),
+      fee: chargeToWire(charge),
+      /* What the swap is actually for, once the network and Mercury have been paid. */
+      investable: D(parsed.data.amount).sub(charge.usdc).toString(),
       proceeds: null,
     });
   });
@@ -311,10 +403,25 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
     }
 
     /*
-     * The network charge comes out of the amount, so the swap is quoted for
-     * what is left after it — not for the whole amount with the charge added
-     * on top. Getting this the wrong way round means the buyer is debited more
-     * than the figure they agreed to, and the shares they receive are priced
+     * No relayer, no trade.
+     *
+     * Mercury's fee rides in the relayer's USDC transfer, and without a relayer
+     * there is no transfer: Jupiter would build the swap alone and it would fill
+     * for nothing. Refusing was decided on 15 October 2026 over trading free.
+     */
+    const relay = read.send.relay;
+    if (relay === undefined) {
+      return c.json(
+        fail("upstream_unavailable", "Trading is unavailable right now. Please try again shortly."),
+        503,
+      );
+    }
+
+    /*
+     * The charge comes out of the amount, so the swap is quoted for what is
+     * left after it — not for the whole amount with the charge added on top.
+     * Getting this the wrong way round means the buyer is debited more than
+     * the figure they agreed to, and the shares they receive are priced
      * against a number they never authorised.
      *
      * Priced before the quote rather than after, because the quote has to be
@@ -335,30 +442,30 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
      * might pay rent for is the USDC one, whichever wrapper wins, so there is
      * no winner to find first.
      */
-    const feeUsdc =
-      read.send.relay === undefined
-        ? NO_FEE.usdc
-        : selling
-          ? (
-              await quoteFee(
-                { chain: market().chain, prices: market().prices },
-                { owner, receivingMint: USDC_MINT },
-              )
-            ).usdc
-          : await (async () => {
-              const probe = await priceOrder(market(), {
-                ticker: shown.ticker,
-                side: shown.side,
-                amount: shown.amount,
-                issuer,
-              });
-              if (probe === null || probe.kind === "refuse") return NO_FEE.usdc;
-              const f = await quoteFee(
-                { chain: market().chain, prices: market().prices },
-                { owner, receivingMint: probe.best.mint },
-              );
-              return f.usdc;
-            })();
+    const network = selling
+      ? await quoteFee(
+          { chain: market().chain, prices: market().prices },
+          { owner, receivingMint: USDC_MINT },
+        )
+      : await (async () => {
+          const probe = await priceOrder(market(), {
+            ticker: shown.ticker,
+            side: shown.side,
+            amount: shown.amount,
+            issuer,
+          });
+          if (probe === null || probe.kind === "refuse") return NO_FEE;
+          return quoteFee(
+            { chain: market().chain, prices: market().prices },
+            { owner, receivingMint: probe.best.mint },
+          );
+        })();
+    /*
+     * A buy's charge is known now, from the dollars agreed to. A sell's waits
+     * for the fresh quote below: Mercury's share is of what the shares fetch,
+     * and that is the one figure the quote has yet to say.
+     */
+    const buying = selling ? null : tradeCharge(network, D(shown.amount), read.tradingFeeBps);
 
     /*
      * Re-priced from the row, not from the decision on it. A stored sell's
@@ -368,7 +475,7 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
      */
     const fresh = await priceOrder(
       market(),
-      selling
+      buying === null
         ? {
             ticker: shown.ticker,
             side: shown.side,
@@ -381,8 +488,8 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
         : {
             ticker: shown.ticker,
             side: shown.side,
-            amount: D(shown.amount).sub(feeUsdc).toFixed(),
-            feeUsdc: feeUsdc.toFixed(),
+            amount: D(shown.amount).sub(buying.usdc).toFixed(),
+            feeUsdc: buying.usdc.toFixed(),
             issuer,
             ...(acceptedImpact(shown) ? { acceptImpact: true } : {}),
           },
@@ -391,14 +498,16 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
     const wire = decisionToWire(fresh);
 
     // The row ends up holding the decision that was acted on, never the one
-    // that was merely displayed. Whatever happens below, this is what is stored.
-    const record = (status: "pending" | "executing" | "refused") =>
+    // that was merely displayed. Whatever happens below, this is what is stored
+    // — with Mercury's fee only when a transaction is built to charge it.
+    const record = (status: "pending" | "executing" | "refused", mercuryFeeUsd: string | null = null) =>
       read.orders.reprice(identity.userId, order.id, {
         decision: wire,
         chosenMint: wire.kind === "refuse" ? null : wire.best.mint,
         referencePrice: wire.fairPricePerShare,
         premiumPct: wire.kind === "refuse" ? null : wire.premium,
         status,
+        mercuryFeeUsd,
       });
 
     const gate = gateExecution({
@@ -407,8 +516,38 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
       maxQuoteDriftBps: DEFAULT_POLICY.maxQuoteDriftBps,
     });
 
+    /* The inputs, at debug, for reproducing one person's order. A thunk so the
+       object is never built while debug is off, which is the default. */
+    orderLog.debug(
+      () => ({
+        userId: identity.userId,
+        orderId: order.id,
+        shownPricePerShare: shown.best.pricePerShare,
+        freshPricePerShare: fresh.kind === "refuse" ? null : (fresh.best.pricePerShare?.toString() ?? null),
+        decision: fresh.kind,
+        verdict: gate.kind,
+      }),
+      "gate inputs",
+    );
+
     if (gate.kind === "refuse") {
       await record("refused");
+      /*
+       * `detail` is the sentence the user is about to read, recorded beside
+       * the machine-readable reason so that a support conversation and a query
+       * are about the same event. Without this the only trace of a refusal was
+       * a row whose status said `refused` and nothing saying why.
+       */
+      orderLog.info(
+        {
+          userId: identity.userId,
+          orderId: order.id,
+          side: fresh.side,
+          verdict: "refuse",
+          detail: gate.detail,
+        },
+        "order refused at execution",
+      );
       return c.json(fail("instrument_not_tradable", gate.detail, { decision: wire }), 409);
     }
 
@@ -416,6 +555,22 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
       // Still pending: the order was never sent, and the same intent can be
       // confirmed again against the price now on screen.
       await record("pending");
+      /*
+       * `warn`, not `info`: this is a user who tried to buy and could not, and
+       * a rate of these climbing means the quote is going stale faster than
+       * people can confirm it — which is a problem with us, not with them.
+       */
+      orderLog.warn(
+        {
+          userId: identity.userId,
+          orderId: order.id,
+          side: fresh.side,
+          verdict: "moved",
+          adverseBps: gate.adverseBps === null ? null : gate.adverseBps.toFixed(1),
+          maxDriftBps: DEFAULT_POLICY.maxQuoteDriftBps,
+        },
+        "order re-quote moved too far, asking again",
+      );
       return c.json(
         fail("price_moved", gate.detail, {
           wasPricePerShare: shown.best.pricePerShare,
@@ -433,6 +588,17 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
     }
 
     /*
+     * What the shares fetch, on a sell. A winning quote always names both
+     * figures; were one missing, the sell is valued at nothing and refused
+     * below rather than filled without its fee.
+     */
+    const proceeds =
+      fresh.best.pricePerShare !== null && fresh.best.filledShares !== null
+        ? fresh.best.pricePerShare.mul(fresh.best.filledShares)
+        : D(0);
+    const charge = buying ?? tradeCharge(network, proceeds, read.tradingFeeBps);
+
+    /*
      * The one refusal a sell keeps, and it is arithmetic rather than policy.
      *
      * The charge is a USDC transfer out of the proceeds. Proceeds that do not
@@ -444,53 +610,44 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
      * position cannot be moved for what moving it costs. Different remedies,
      * and this one has none.
      */
-    if (selling && feeUsdc.gt(0) && fresh.best.pricePerShare !== null && fresh.best.filledShares !== null) {
-      const proceeds = fresh.best.pricePerShare.mul(fresh.best.filledShares);
-      if (proceeds.lte(feeUsdc)) {
-        await record("refused");
-        return c.json(
-          fail(
-            "instrument_not_tradable",
-            `This is worth ${asUsd(proceeds)}, which is less than the ${asUsd(feeUsdc)} network fee to sell it.`,
-            { decision: wire },
-          ),
-          409,
-        );
-      }
+    if (selling && charge.usdc.gt(0) && proceeds.lte(charge.usdc)) {
+      await record("refused");
+      return c.json(
+        fail(
+          "instrument_not_tradable",
+          `This is worth ${asUsd(proceeds)}, which is less than the ${asUsd(charge.usdc)} in fees to sell it.`,
+          { decision: wire },
+        ),
+        409,
+      );
     }
 
     const quote = { quoteId: fresh.best.quoteId, raw: fresh.best.quoteRaw };
 
     /*
-     * Sponsored when there is a relayer to pay: the buyer signs a transaction
-     * whose fee payer is ours, and repays the network cost in USDC inside the
-     * same message. Priced here rather than taken from the quote the ticket
-     * showed, because it turns on whether the buyer holds the token — which a
-     * moment ago they might not have.
+     * The buyer signs a transaction whose fee payer is ours, and pays the
+     * network cost and Mercury's fee in one USDC transfer inside the same
+     * message. Priced here rather than taken from the quote the ticket showed,
+     * because the network part turns on whether the buyer holds the token —
+     * which a moment ago they might not have.
      */
-    const transactions =
-      read.send.relay === undefined
-        ? await market().quotes.buildSwap(quote, owner)
-        : [
-            (
-              await buildSponsored(
-                {
-                  quotes: market().quotes,
-                  lookups: rpcLookupTables(rpc),
-                  relay: read.send.relay,
-                  blockhash: async () => {
-                    const { value } = await rpc.getLatestBlockhash().send();
-                    return {
-                      blockhash: value.blockhash,
-                      lastValidBlockHeight: value.lastValidBlockHeight,
-                    };
-                  },
-                },
-                { quote, owner, feeUsdc, side: shown.side },
-              )
-            ).wire,
-          ];
-    await record("executing");
+    const { wire: built } = await buildSponsored(
+      {
+        quotes: market().quotes,
+        lookups: lookupTables,
+        relay,
+        blockhash: async () => {
+          const { value } = await rpc.getLatestBlockhash().send();
+          return {
+            blockhash: value.blockhash,
+            lastValidBlockHeight: value.lastValidBlockHeight,
+          };
+        },
+      },
+      { quote, owner, feeUsdc: charge.usdc, side: shown.side },
+    );
+    const transactions = [built];
+    await record("executing", charge.mercury.toString());
     return c.json({
       transactions,
       decision: wire,

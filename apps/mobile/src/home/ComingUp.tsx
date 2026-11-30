@@ -3,7 +3,7 @@ import { StyleSheet, Text as RNText, View } from "react-native";
 import { useRouter } from "expo-router";
 import { useQueries } from "@tanstack/react-query";
 import type { BasketPortfolioSnapshot } from "@mercury/types";
-import { displayBasketName, pct, usd, type EventKind } from "@mercury/view";
+import { displayBasketName, interestText, pct, usd, type EventKind } from "@mercury/view";
 import { apiFetch, useMarketStatus, type Borrow } from "../api";
 import { useOwnedBasketPortfolios } from "../baskets/api";
 import { KindGlyph } from "../activity/marks";
@@ -46,12 +46,13 @@ type Item = {
  */
 export const ComingUp = ({
   borrow,
-  cashUsd,
+  earnUsd,
   apr,
 }: {
   borrow: Borrow | undefined;
-  cashUsd: number;
-  /** Cash's yearly rate, as a percentage. */
+  /** What is in Earn. Cash in the wallet earns nothing; only this does. */
+  earnUsd: number;
+  /** What Earn pays a year, as a percentage. */
   apr: number;
 }) => {
   const router = useRouter();
@@ -113,20 +114,20 @@ export const ComingUp = ({
       key: "loan",
       kind: "borrow",
       title: "Loan interest",
-      detail: `${pct(borrow.borrowApy * 100, 1)} a year on ${usd(borrow.debtUsd)}`,
+      detail: `${borrow.interestUsdc === null ? "" : `${interestText(borrow.interestUsdc)} so far · `}${pct(borrow.borrowApy * 100, 1)} a year on ${usd(borrow.owedUsdc)}`,
       at: null,
-      right: `≈${usd((borrow.debtUsd * borrow.borrowApy) / 12)}/mo`,
+      right: `≈${usd((borrow.owedUsdc * borrow.borrowApy) / 12)}/mo`,
       onPress: () => router.push("/borrow"),
     });
   }
-  if (cashUsd > 0 && apr > 0) {
+  if (earnUsd > 0 && apr > 0) {
     items.push({
-      key: "cash",
+      key: "earn",
       kind: "interest",
-      title: "Cash earning",
-      detail: `${pct(apr, 1)} a year on ${usd(cashUsd)}`,
+      title: "Earning",
+      detail: `${pct(apr, 1)} a year on ${usd(earnUsd)} in Earn`,
       at: null,
-      right: `≈${usd((cashUsd * apr) / 100 / 12)}/mo`,
+      right: `≈${usd((earnUsd * apr) / 100 / 12)}/mo`,
       onPress: () => router.navigate("/money"),
     });
   }

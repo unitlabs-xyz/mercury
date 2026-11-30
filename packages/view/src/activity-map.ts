@@ -23,8 +23,8 @@ export interface ActivityItem {
  *
  * The server's feed is deliberately thin — docs/05 calls it denormalised on
  * purpose, read constantly and never joined — so `details` is empty here rather
- * than invented. The rows that carry detail are fills, and those arrive with
- * execution in subsystem 3.
+ * than invented. What a row is made of is its receipt, fetched by `id` when the
+ * row is opened; see `receipt.ts`.
  */
 const KIND: Record<string, EventKind> = {
   transfer_in: "receive",
@@ -45,7 +45,17 @@ const KIND: Record<string, EventKind> = {
   pledge: "pledge",
   unpledge: "unpledge",
   loan_alert: "loan_alert",
+  earn_deposit: "earn_deposit",
+  earn_withdraw: "earn_withdraw",
 };
+
+const INTERNAL = new Set([
+  "basket_funding",
+  "withdraw_in_kind",
+  "liquidate_to_usdc",
+  "earn_deposit",
+  "earn_withdraw",
+]);
 
 /** Which way money moved, for the sign and the colour. */
 const FLOW: Partial<Record<EventKind, "in" | "out">> = {
@@ -66,6 +76,7 @@ const FLOW: Partial<Record<EventKind, "in" | "out">> = {
 export const toEvent = (i: ActivityItem): Event => {
   const kind = KIND[i.kind] ?? "receive";
   return {
+    id: i.id,
     date: i.occurredAt.slice(0, 10),
     kind,
     title: i.title,
@@ -76,15 +87,11 @@ export const toEvent = (i: ActivityItem): Event => {
       i.amountUsd === null
         ? null
         : Math.abs(Number(i.amountUsd)).toLocaleString("en-US", { style: "currency", currency: "USD" }),
-    flow:
-      i.kind === "basket_funding" || i.kind === "withdraw_in_kind" || i.kind === "liquidate_to_usdc"
-        ? null
-        : (FLOW[kind] ??
-          (i.amountUsd === null || Number(i.amountUsd) === 0
-            ? null
-            : Number(i.amountUsd) < 0
-              ? "out"
-              : "in")),
+    // Money moving within the account, to a basket or to Earn and back: no sign either way.
+    flow: INTERNAL.has(i.kind)
+      ? null
+      : (FLOW[kind] ??
+        (i.amountUsd === null || Number(i.amountUsd) === 0 ? null : Number(i.amountUsd) < 0 ? "out" : "in")),
     details: [],
     ...(i.txSignature ? { signature: i.txSignature } : {}),
     ...(i.mint ? { mint: i.mint } : {}),

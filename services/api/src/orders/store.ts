@@ -1,12 +1,15 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { instruments, orders, tokens } from "../db/schema.js";
+import { logger } from "../log/index.js";
 
 /*
  * `partially_filled` and `expired` were here with nothing able to write them.
  * A swap is one atomic transaction — it lands or it does not — and expiry
  * belonged to trigger orders, which are not built. See @mercury/types.
  */
+const log = logger("orders");
+
 export type OrderStatus = "pending" | "executing" | "filled" | "queued" | "cancelled" | "refused";
 
 export interface NewOrder {
@@ -31,6 +34,12 @@ export interface Repricing {
   readonly referencePrice: string | null;
   readonly premiumPct: string | null;
   readonly status: OrderStatus;
+  /**
+   * Mercury's fee in the transaction this pass built. Absent when it built
+   * none — a refusal, or a price that moved — and stored as null then, so the
+   * row never keeps the fee of a build that its decision no longer describes.
+   */
+  readonly mercuryFeeUsd?: string | null;
 }
 
 export interface StoredOrder {
@@ -46,6 +55,8 @@ export interface StoredOrder {
    */
   readonly usdAmount: string;
   readonly max: boolean;
+  /** Mercury's fee in the last transaction built for it. Null until one is. */
+  readonly mercuryFeeUsd: string | null;
   readonly createdAt: string;
 }
 
@@ -82,7 +93,12 @@ export const pgOrderStore = (db: Db): OrderStore => ({
       .from(instruments)
       .where(eq(instruments.ticker, order.ticker))
       .limit(1);
-    if (instrument === undefined) throw new Error(`no instrument row for ${order.ticker}`);
+    if (instrument === undefined) {
+      /* A ticker the API offered and the database does not have, which means
+         the stocks job and the shelf disagree. */
+      log.error({ ticker: order.ticker }, "no instrument row for a ticker that was quoted");
+      throw new Error(`no instrument row for ${order.ticker}`);
+    }
 
     const chosenTokenId = await tokenIdFor(db, order.chosenMint);
 
@@ -106,9 +122,32 @@ export const pgOrderStore = (db: Db): OrderStore => ({
         status: orders.status,
         usdAmount: orders.usdAmount,
         max: orders.max,
+        mercuryFeeUsd: orders.mercuryFeeUsd,
         createdAt: orders.createdAt,
       });
     if (saved === undefined) throw new Error("order insert returned nothing");
+
+    /*
+     * The other half of the money story: an order that was asked for. With
+     * "order settled" and "order refused at execution" this makes the whole
+     * path countable — asked, refused, filled — which is what a conversion
+     * rate is, and none of it was recorded before.
+     *
+     * `usdAmount` is what the user typed rather than what they hold, so it is
+     * not a balance; `max` says whether they asked to sell the lot.
+     */
+    log.info(
+      {
+        userId: order.userId,
+        orderId: saved.id,
+        side: order.side,
+        ticker: order.ticker,
+        usdAmount: order.usdAmount,
+        max: order.max ?? false,
+        status: order.status,
+      },
+      "order created",
+    );
 
     return {
       id: saved.id,
@@ -116,6 +155,7 @@ export const pgOrderStore = (db: Db): OrderStore => ({
       status: saved.status,
       usdAmount: saved.usdAmount,
       max: saved.max,
+      mercuryFeeUsd: saved.mercuryFeeUsd,
       createdAt: saved.createdAt.toISOString(),
     };
   },
@@ -128,6 +168,7 @@ export const pgOrderStore = (db: Db): OrderStore => ({
         status: orders.status,
         usdAmount: orders.usdAmount,
         max: orders.max,
+        mercuryFeeUsd: orders.mercuryFeeUsd,
         createdAt: orders.createdAt,
       })
       .from(orders)
@@ -144,6 +185,7 @@ export const pgOrderStore = (db: Db): OrderStore => ({
           status: row.status,
           usdAmount: row.usdAmount,
           max: row.max,
+          mercuryFeeUsd: row.mercuryFeeUsd,
           createdAt: row.createdAt.toISOString(),
         };
   },
@@ -164,6 +206,7 @@ export const pgOrderStore = (db: Db): OrderStore => ({
         referencePrice: next.referencePrice,
         premiumPct: next.premiumPct,
         status: next.status,
+        mercuryFeeUsd: next.mercuryFeeUsd ?? null,
       })
       .where(and(eq(orders.id, id), eq(orders.userId, userId)));
   },

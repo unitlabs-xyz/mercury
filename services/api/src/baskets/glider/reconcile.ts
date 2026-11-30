@@ -1,4 +1,5 @@
 import { and, asc, eq, gte, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import { logger } from "../../log/index.js";
 import {
   BasketExitMessage,
   BasketExitMode,
@@ -48,6 +49,8 @@ type ExitRow = Omit<
   nonce: string;
   operationId: string;
 };
+
+const log = logger("baskets");
 
 export interface VerifiedExitTransfer {
   readonly mint: string;
@@ -188,7 +191,7 @@ async function recordTransfer(
       userId: row.userId,
       kind: isUsdc ? "liquidate_to_usdc" : "withdraw_in_kind",
       occurredAt: tx.blockTime === null ? new Date() : new Date(tx.blockTime * 1_000),
-      title: isUsdc ? `Exited ${row.payload.templateName} to USDC` : `Received ${expected.symbol}`,
+      title: isUsdc ? `Sold ${row.payload.templateName} to cash` : `Received ${expected.symbol}`,
       subtitle: `${displayQuantity(transfer.rawAmount, transfer.decimals)} ${expected.symbol} from ${row.payload.templateName}`,
       amountUsd: isUsdc ? quantity : null,
       tokenQuantity: quantity,
@@ -204,7 +207,7 @@ async function recordTransfer(
       set: {
         kind: isUsdc ? "liquidate_to_usdc" : "withdraw_in_kind",
         occurredAt: tx.blockTime === null ? new Date() : new Date(tx.blockTime * 1_000),
-        title: isUsdc ? `Exited ${row.payload.templateName} to USDC` : `Received ${expected.symbol}`,
+        title: isUsdc ? `Sold ${row.payload.templateName} to cash` : `Received ${expected.symbol}`,
         subtitle: `${displayQuantity(transfer.rawAmount, transfer.decimals)} ${expected.symbol} from ${row.payload.templateName}`,
         amountUsd: isUsdc ? quantity : null,
         tokenQuantity: quantity,
@@ -421,7 +424,7 @@ export async function reconcileBasketExits(
       if (state === "stopped") stopped += 1;
     } catch (error) {
       failed += 1;
-      console.error(`basket-exit reconciliation failed for action ${row.id}`, error);
+      log.error({ actionId: row.id, err: error }, "basket-exit reconciliation failed");
       await defer(db, row, now).catch(() => undefined);
     } finally {
       recorded += progress.recorded;

@@ -1,5 +1,6 @@
 import { serve } from "@hono/node-server";
 import {
+  backgroundDeps,
   buildAuthDeps,
   buildDeps,
   buildReadDeps,
@@ -14,16 +15,27 @@ import { pollUnsettledDeposits } from "./funding/poll.js";
 import { syncStocks } from "./stocks/sync.js";
 import { warmPrices } from "./prices/warm.js";
 import { RECORD_MAX_AGE_MS, prunePriceBars, recordPriceBars } from "./prices/record.js";
+import { pruneNotifications } from "./notify/inbox-queries.js";
 import { syncAllPositions } from "./portfolio/sync.js";
 import { syncAllWalletEvents } from "./wallet-events/sync.js";
 import { KAMINO_LENDING_PROGRAM } from "./lending/kamino.js";
 import { snapshotAllPortfolios } from "./portfolio/snapshot.js";
+import { missedSnapshots } from "./portfolio/snapshot-retry.js";
 import { watchAllLoans } from "./lending/watch-loans.js";
 import { loggingNotifier, resendNotifier } from "./notify/resend.js";
 import { createApp } from "./app.js";
 import { inMemoryBuilds } from "./relay/builds.js";
 import { keypairRelaySigner } from "./relay/signer.js";
 import { exitOnUncaught, oneLineErrors } from "./log.js";
+import { telemetryEndpoint } from "./telemetry/otel.js";
+import { forwardConsoleToOtel } from "./telemetry/console-logs.js";
+import { every, type EveryDeps } from "./jobs/every.js";
+import { cadence, presence } from "./jobs/presence.js";
+import { pushed } from "./jobs/pushed.js";
+import { watchAddresses, type Watch } from "./jobs/watch.js";
+import { tokenAccountAddresses } from "./portfolio/accounts.js";
+import { streamAddresses } from "./wallet-events/streams.js";
+import { logger } from "./log/index.js";
 
 /*
  * First, so that nothing after it, a bad config included, logs a stack trace.
@@ -31,6 +43,32 @@ import { exitOnUncaught, oneLineErrors } from "./log.js";
  */
 oneLineErrors();
 exitOnUncaught();
+/*
+ * Anything that still writes to the console, on to the collector.
+ *
+ * Our own code logs through pino now (`log/index.ts`), so this is no longer
+ * the path our log lines take — it is the net under everything else. Hono, the
+ * Solana libraries and the Kamino SDK all write to the console on their own,
+ * and without this their output stops at the container's stdout, which nothing
+ * reads: `grafana/otel-lgtm` ingests OTLP only.
+ *
+ * After `oneLineErrors`, so an Error has already become its one line by the
+ * time this reads the arguments. Reversed, the forward would see the raw Error
+ * and send a stack.
+ */
+forwardConsoleToOtel();
+
+/**
+ * The boot sequence's own logger.
+ *
+ * Each capability announces itself with `on` as a field rather than only in a
+ * sentence, which is what the comments below have been asking for all along: a
+ * deployment that believes it is sponsoring transactions, or warning
+ * borrowers, and is not looks exactly like one whose upstream is down, and the
+ * two are fixed in different places. As a field, "which capabilities were off
+ * on this deploy" is a query.
+ */
+const boot = logger("boot");
 
 const config = readConfig();
 const port = Number(process.env.PORT ?? 8787);
@@ -43,11 +81,29 @@ const port = Number(process.env.PORT ?? 8787);
  * traffic, which is the right outcome: the old code and the old schema agree.
  */
 await applyMigrations(config.databaseUrl);
-console.log("migrations: up to date");
+boot.info("migrations up to date");
+
+/*
+ * Whether anything is watching, said out loud.
+ *
+ * The same reason the relayer, Jupiter's tier and the Pyth feed each announce
+ * themselves: a deployment that believes it is reporting telemetry and is not
+ * looks exactly like one whose collector is down, and those two are fixed in
+ * different places and by different people. The SDK itself started before this
+ * line — before `index.ts` was even imported — so this reports a fact rather
+ * than deciding one.
+ */
+const telemetry = telemetryEndpoint();
+boot.info(
+  { on: telemetry !== null, ...(telemetry === null ? {} : { endpoint: telemetry }) },
+  telemetry === null ? "telemetry off (OTEL_EXPORTER_OTLP_ENDPOINT unset)" : "telemetry on",
+);
 
 await syncConfiguredCatalog(config);
 
-const auth = buildAuthDeps(config);
+/* Who is using the app right now, so position-sync can be quick for them alone. */
+const here = presence();
+const auth = { ...buildAuthDeps(config), onSeen: here.seen };
 const deps = buildDeps(config);
 /*
  * The relayer, if one is configured. Built here because loading a key is async.
@@ -59,16 +115,32 @@ const relay =
   config.relayerSecretKey === undefined
     ? undefined
     : { signer: await keypairRelaySigner(config.relayerSecretKey), builds: inMemoryBuilds() };
-console.log(
+boot.info(
+  /* `payer` is our own hot wallet, not a user's, and naming it is the point:
+     a relayer nobody funded looks exactly like one that is switched off. */
+  { on: relay !== undefined, ...(relay === undefined ? {} : { payer: relay.signer.address }) },
   relay === undefined
-    ? "sponsorship: off (RELAYER_SECRET_KEY unset); buyers pay their own network costs"
-    : `sponsorship: on, paying from ${relay.signer.address}`,
+    ? "sponsorship off (RELAYER_SECRET_KEY unset); stock trades are refused, sends pay their own network costs"
+    : "sponsorship on",
+);
+/* The rate every trade turns on, and where the money goes, so neither has to
+   be inferred. `collector` is our own relayer account, as `payer` above. */
+boot.info(
+  {
+    bps: config.tradingFeeBps,
+    ...(relay === undefined ? { collected: false } : { collected: true, collector: relay.signer.address }),
+  },
+  relay === undefined ? "trading fee set, but no trades without a relayer" : "trading fee collected",
 );
 // Which Jupiter tier the rate limits in the logs below belong to.
-console.log(
+boot.info(
+  {
+    keys: config.jupiterApiKeys.length,
+    host: config.jupiterApiKeys.length === 0 ? "lite-api.jup.ag" : "api.jup.ag",
+  },
   config.jupiterApiKeys.length === 0
-    ? "jupiter: keyless (JUPITER_API_KEYS unset); lite-api.jup.ag free tier"
-    : `jupiter: ${config.jupiterApiKeys.length} key${config.jupiterApiKeys.length === 1 ? "" : "s"}, rotated per request; api.jup.ag`,
+    ? "jupiter keyless (JUPITER_API_KEYS unset); free tier"
+    : "jupiter keys rotated per request",
 );
 
 /*
@@ -77,10 +149,11 @@ console.log(
  * believes it reads Pyth and does not would refuse orders all weekend without
  * anything saying why.
  */
-console.log(
+boot.info(
+  { pyth: config.pythApiKey !== undefined },
   config.pythApiKey === undefined
-    ? "reference: issuer feed only (PYTH_API_KEY unset); it stops advancing at the closing bell"
-    : "reference: Pyth first, issuer feed as fallback",
+    ? "reference feed is the issuer's only (PYTH_API_KEY unset); it stops advancing at the closing bell"
+    : "reference feed is Pyth, with the issuer's as fallback",
 );
 
 /*
@@ -92,10 +165,11 @@ const notifier =
   config.resendApiKey === undefined
     ? loggingNotifier()
     : resendNotifier({ apiKey: config.resendApiKey, from: config.notifyFrom });
-console.log(
+boot.info(
+  { emailed: config.resendApiKey !== undefined },
   config.resendApiKey === undefined
-    ? "loan alerts: in-app only (RESEND_API_KEY unset); nothing is emailed"
-    : `loan alerts: emailed from ${config.notifyFrom}`,
+    ? "loan alerts in-app only (RESEND_API_KEY unset); nothing is emailed"
+    : "loan alerts emailed",
 );
 
 /*
@@ -112,40 +186,54 @@ console.log(
  */
 const fund =
   config.relayApiKey === undefined
-    ? (console.log("funding: off (RELAY_API_KEY unset); add cash from another chain is hidden"), undefined)
+    ? (boot.info({ on: false }, "funding off (RELAY_API_KEY unset); add cash from another chain is hidden"),
+      undefined)
     : {
         relay: createRelayClient({ apiKey: config.relayApiKey }),
         store: createFundingStore(auth.db),
         minimumUsd: config.fundMinimumUsd,
+        fee: { bps: config.depositFeeBps, recipient: config.depositFeeRecipient },
         webhookSecret: config.relayApiKey,
       };
 if (fund !== undefined) {
-  console.log(`funding: on, minimum $${config.fundMinimumUsd}, refunds to the sending wallet`);
+  boot.info({ on: true, minimumUsd: config.fundMinimumUsd }, "funding on, refunds to the sending wallet");
+  /* Where deposit fees go, said once, because Relay holds them until somebody
+     claims them. `recipient` is one of our own accounts, not a user's. */
+  const depositFeeOn = config.depositFeeRecipient !== undefined && config.depositFeeBps !== 0;
+  boot.info(
+    {
+      on: depositFeeOn,
+      bps: config.depositFeeBps,
+      ...(config.depositFeeRecipient === undefined ? {} : { recipient: config.depositFeeRecipient }),
+    },
+    depositFeeOn
+      ? "deposit fee charged on anything but Circle USDC, credited by Relay"
+      : "deposit fee off (DEPOSIT_FEE_RECIPIENT unset or DEPOSIT_FEE_BPS 0); no deposit is charged",
+  );
 }
 
 const read = buildReadDeps(auth.db, deps, config, relay, fund);
 
-/**
- * A background job, on its own clock.
- *
- * The next run is scheduled after the last one finishes, never on a fixed
- * tick: a pass that overruns its interval must not have a second one start
- * behind it and write the same rows twice. A failure is logged and the
- * schedule continues — an upstream being down is a reason to try again later,
- * not to stop trying.
+/*
+ * The jobs' own chain readers, over the public endpoints in turn, so the paid
+ * plan is left for what a person waits on. See `backgroundDeps`.
  */
-const every = (name: string, ms: number, run: () => Promise<string | null>) => {
-  const tick = async () => {
-    try {
-      const note = await run();
-      if (note !== null) console.log(`${name}: ${note}`);
-    } catch (error: unknown) {
-      console.error(`${name} failed:`, error);
-    }
-    setTimeout(() => void tick(), ms).unref();
-  };
-  void tick();
-};
+const jobs = backgroundDeps(deps, config);
+const jobRead = buildReadDeps(auth.db, jobs.deps, config, relay, fund);
+boot.info(
+  { lane: jobs.lane === null ? "paid" : "public", endpoints: jobs.lane?.urls.length ?? 1 },
+  jobs.lane === null
+    ? "background jobs read the paid RPC (SOLANA_PUBLIC_RPC_URLS set empty)"
+    : "background jobs read public RPCs in turn",
+);
+
+/**
+ * When a job first runs. Offsets, so a deploy does not have every job read
+ * every wallet in the same second: that is what the node refused, every call,
+ * for the first minute after the Earn deploy (22 October 2026). A pass whose
+ * own calls the lane refused waits longer before the next (see `strain.ts`).
+ */
+const jobClock = (startAfterMs: number): EveryDeps => ({ startAfterMs });
 
 /**
  * The background half of the system, and the whole of it. This is the only
@@ -157,15 +245,23 @@ const every = (name: string, ms: number, run: () => Promise<string | null>) => {
  * its job plan was deleted rather than left to describe a system that does not
  * exist — and no serverless cron, because this is not deployed as functions.
  *
- * | Job                  | Cadence | Writes                                               |
- * | -------------------- | ------- | ---------------------------------------------------- |
- * | `prices`             | 20s     | `price_bar`, and it fills the shared price board     |
- * | `price-bar-prune`    | 6h      | deletes minute bars past thirty days                 |
- * | `stocks`             | 6h      | `instrument`, `token`, `multiplier_event`            |
- * | `position-sync`      | 2s      | `lot`, `position`, `activity` — including dividends  |
- * | `wallet-events`      | 30s     | `activity`, for SOL and USDC transfers               |
- * | `portfolio-snapshot` | 1h      | `portfolio_snapshot`                                 |
- * | `loan-watch`         | 5m      | `loan_alert`, `activity`, and an email               |
+ * | Job                  | Cadence | Writes                                                                        |
+ * | -------------------- | ------- | ----------------------------------------------------------------------------- |
+ * | `prices`             | 20s     | `price_bar`, and it fills the shared price board                              |
+ * | `price-bar-prune`    | 6h      | deletes minute bars past thirty days                                          |
+ * | `stocks`             | 6h      | `instrument`, `token`, `multiplier_event`                                     |
+ * | `position-sync`      | 10s     | `lot`, `position`, `activity` (dividends too); `disposal` written and deleted |
+ * | `wallet-events`      | 30s     | `activity`, for SOL and USDC transfers                                        |
+ * | `funding-poll`       | 60s     | `funding_intent`, Relay's verdict on a deposit; only when Relay is configured |
+ * | `portfolio-snapshot` | 1h      | `portfolio_snapshot`                                                          |
+ * | `snapshot-retry`     | 5m      | `portfolio_snapshot`, for accounts the hour's pass missed, within that hour   |
+ * | `loan-watch`         | 5m      | `loan_alert`, `activity`, and an email                                        |
+ *
+ * The two per-wallet jobs tick at those intervals but read almost nothing on
+ * most of them: the chain tells them which wallets moved, and a wallet nobody
+ * has said anything about is read once a sweep. The jobs that read the chain
+ * do it over public endpoints in turn, and start at different offsets after
+ * boot (`jobClock`).
  *
  * One job the design called for is not here: a poller for Jupiter trigger
  * orders. Trigger orders are not built, and `gateExecution` turns the decision
@@ -217,10 +313,15 @@ every("prices", 20_000, async () => {
  * Six hours, because a minute bar thirty days old is no worse at thirty days
  * and six hours. Quiet when there was nothing to drop.
  */
-every("price-bar-prune", 6 * 60 * 60 * 1000, async () => {
-  const dropped = await prunePriceBars(auth.db, new Date());
-  return dropped === 0 ? null : `${dropped} minute bars past thirty days dropped`;
-});
+every(
+  "price-bar-prune",
+  6 * 60 * 60 * 1000,
+  async () => {
+    const dropped = await prunePriceBars(auth.db, new Date());
+    return dropped === 0 ? null : `${dropped} minute bars past thirty days dropped`;
+  },
+  jobClock(90_000),
+);
 
 /**
  * What a custom basket may hold.
@@ -230,42 +331,164 @@ every("price-bar-prune", 6 * 60 * 60 * 1000, async () => {
  * unversioned, so the less it is leaned on the better. Nothing user-facing
  * waits on this: the picker reads the table it fills.
  */
-every("basket-assets", 24 * 60 * 60 * 1000, async () => {
-  const s = await read.baskets.syncAssets();
-  if (s.held) return `held: ${s.offered} offered against a larger catalogue, keeping what we had`;
-  return `${s.written} assets`;
-});
-
-every("stocks", 6 * 60 * 60 * 1000, async () => {
-  const s = await syncStocks(auth.db, { supportedStocks: deps.supportedStocks, prices: deps.prices });
-  return `${s.instruments} instruments, ${s.tokens} tokens`;
-});
-
-/**
- * Two seconds, so a deposit shows up while the person who made it is still
- * looking at the screen.
- *
- * At that cadence a quiet pass is the common case, so only a pass that changed
- * something or failed says anything — logging every two seconds would bury the
- * passes that matter.
- */
-every("position-sync", 2_000, async () => {
-  const s = await syncAllPositions(auth.db, buildReconcileDeps(deps));
-  if (s.written === 0 && s.failed === 0) return null;
-  return (
-    `${s.written} rows across ${s.reconciled}/${s.wallets} wallets` +
-    (s.failed > 0 ? `, ${s.failed} failed` : "")
-  );
-});
+every(
+  "basket-assets",
+  24 * 60 * 60 * 1000,
+  async () => {
+    const s = await read.baskets.syncAssets();
+    if (s.held) return `held: ${s.offered} offered against a larger set, keeping what we had`;
+    return `${s.written} assets`;
+  },
+  jobClock(180_000),
+);
 
 /**
- * Thirty seconds, because this answers "what happened" and `position-sync`
- * already answers "what do I hold" every two. The balance a user checks is the
- * fresh one; only the row in the feed waits.
- *
- * Two streams per wallet — its own address for native SOL, its USDC account for
- * cash — so a quiet pass is four calls a minute per wallet and says nothing.
+ * Once a day. A notification is news, and news past ninety days is history,
+ * which Activity already keeps. Quiet when there was nothing to drop.
  */
+every(
+  "notification-prune",
+  24 * 60 * 60 * 1000,
+  async () => {
+    const dropped = await pruneNotifications(auth.db, new Date());
+    return dropped === 0 ? null : `${dropped} notifications past ninety days dropped`;
+  },
+  jobClock(150_000),
+);
+
+every(
+  "stocks",
+  6 * 60 * 60 * 1000,
+  async () => {
+    const s = await syncStocks(auth.db, { supportedStocks: deps.supportedStocks, prices: deps.prices });
+    return `${s.instruments} instruments, ${s.tokens} tokens`;
+  },
+  jobClock(60_000),
+);
+
+/*
+ * What the chain tells the two per-wallet jobs, instead of their asking.
+ *
+ * Both jobs used to read every wallet on a timer in case something had
+ * happened, and almost nothing ever had. Two kinds of subscription cover
+ * between them everything either job used to poll for:
+ *
+ * - `logsSubscribe` on the rows of `wallet_stream` — a wallet's own address
+ *   and its USDC account — which is every transaction that names either.
+ * - `accountSubscribe` on the wallet's token accounts, which is the only way
+ *   to hear money arrive: a transfer names the two token accounts and the
+ *   sender's authority, never the recipient.
+ *
+ * Either notice marks the wallet for both jobs. A buy moves a token account
+ * and a deposit changes what the feed should say, and a job reading a wallet
+ * that turns out to have nothing new costs one pass of SQL.
+ *
+ * Nothing is watched when the jobs are on the paid endpoint, which does not
+ * serve subscriptions at all; then both jobs poll exactly as they did before.
+ */
+
+/**
+ * How long a wallet may go unread while the node is pushing its news.
+ *
+ * The safety net under the subscriptions, and the whole of what the stream is
+ * trusted for. A notification dropped between the node and us leaves that
+ * wallet behind by this much and no more.
+ */
+const EVENTS_SWEEP_MS = 10 * 60_000;
+const POSITIONS_SWEEP_MS = 15 * 60_000;
+
+/**
+ * How often a wallet is asked what token accounts it has.
+ *
+ * The one read left in `position-sync`'s steady state, so it is the one thing
+ * here with a cost: a call per wallet, once per this. An account that appears
+ * between two of these is not missed — opening one names its owner, so the
+ * wallet's own log subscription fires and the wallet is read anyway.
+ */
+const ACCOUNT_DISCOVERY_MS = 10 * 60_000;
+
+const eventsLog = logger("wallet-events");
+const positionsLog = logger("position-sync");
+
+/* Ten seconds for a wallet whose owner has the app open, and once a minute for
+   anyone else's: what decided a pass before anything was pushed, and what
+   decides one again whenever the stream cannot be trusted. */
+const syncCadence = cadence({ here });
+
+let heldAccounts: Watch | null = null;
+const eventsPushed = pushed({
+  live: () => jobs.subscriptions?.live ?? false,
+  sweepMs: EVENTS_SWEEP_MS,
+});
+const positionsPushed = pushed({
+  /* Live sockets are not enough: everything subscribed to can be healthy while
+     the list of what to subscribe to has gone stale, and a token account
+     nothing is watching is a deposit nobody hears about. */
+  live: () => (jobs.subscriptions?.live ?? false) && (heldAccounts?.current() ?? false),
+  blind: syncCadence,
+  sweepMs: POSITIONS_SWEEP_MS,
+});
+const walletChanged = (wallet: string) => {
+  eventsPushed.changed(wallet);
+  positionsPushed.changed(wallet);
+};
+
+const eventStreams =
+  jobs.subscriptions === null
+    ? null
+    : watchAddresses({
+        addresses: () => streamAddresses(auth.db),
+        subscribe: (address, told) => jobs.subscriptions!.logsMentioning(address, told),
+        told: walletChanged,
+      });
+
+const jobHistory = jobs.deps.history;
+heldAccounts =
+  jobs.subscriptions === null || jobHistory.tokenAccounts === undefined
+    ? null
+    : watchAddresses({
+        addresses: () =>
+          tokenAccountAddresses(auth.db, { tokenAccounts: (o) => jobHistory.tokenAccounts!(o) }),
+        subscribe: (address, told) => jobs.subscriptions!.accountChanges(address, told),
+        told: walletChanged,
+        everyMs: ACCOUNT_DISCOVERY_MS,
+      });
+
+/**
+ * Ten seconds, because that is how soon news the socket brought is acted on.
+ *
+ * A pass reads a wallet an account of theirs moved under, and otherwise one
+ * whose sweep is due. Before, it read every wallet whose owner had the app
+ * open every ten seconds and everyone else's every minute, and four reads in
+ * five were ones nobody saw — each two token-program calls and a Kamino read
+ * on the background lane (23 October 2026).
+ *
+ * A quiet pass is the common case, so only a pass that changed something or
+ * failed says anything.
+ */
+every(
+  "position-sync",
+  10_000,
+  async () => {
+    if (heldAccounts !== null) {
+      try {
+        await heldAccounts.refresh();
+      } catch (error) {
+        /* The pass still reads the chain: the accounts already watched are
+           unaffected, and `current` turns the stream off if this keeps up. */
+        positionsLog.error({ err: error }, "could not bring the watched token accounts up to date");
+      }
+    }
+    const s = await syncAllPositions(auth.db, buildReconcileDeps(jobs.deps), positionsPushed);
+    if (s.written === 0 && s.failed === 0) return null;
+    return (
+      `${s.written} rows across ${s.reconciled}/${s.wallets} wallets` +
+      (s.failed > 0 ? `, ${s.failed} failed` : "")
+    );
+  },
+  jobClock(3_000),
+);
+
 /*
  * Relay's own verdict, pulled rather than pushed.
  *
@@ -277,45 +500,117 @@ every("position-sync", 2_000, async () => {
  */
 if (fund !== undefined) {
   const funding = fund;
-  every("funding-poll", 60_000, async () => {
-    const s = await pollUnsettledDeposits({ store: funding.store, relay: funding.relay });
-    if (s.settled === 0 && s.failed === 0) return null;
-    return `${s.settled} settled of ${s.asked} asked` + (s.failed > 0 ? `, ${s.failed} failed` : "");
-  });
+  every(
+    "funding-poll",
+    60_000,
+    async () => {
+      const s = await pollUnsettledDeposits({ store: funding.store, relay: funding.relay });
+      if (s.settled === 0 && s.failed === 0) return null;
+      return `${s.settled} settled of ${s.asked} asked` + (s.failed > 0 ? `, ${s.failed} failed` : "");
+    },
+    jobClock(20_000),
+  );
 }
 
-every("wallet-events", 30_000, async () => {
-  const s = await syncAllWalletEvents(auth.db, {
-    history: deps.history,
-    lendingProgram: KAMINO_LENDING_PROGRAM,
-    ...(relay === undefined ? {} : { relayer: relay.signer.address }),
-    ...(deps.basketProvider ? { exitOperations: deps.basketProvider } : {}),
-    ...(fund === undefined ? {} : { fundingDeposits: true }),
-  });
-  if (s.written === 0 && s.failed === 0) return null;
-  return (
-    `${s.written} rows across ${s.checked}/${s.wallets} wallets` +
-    (s.failed > 0 ? `, ${s.failed} failed` : "")
-  );
-});
+/**
+ * Thirty seconds, because this answers "what happened" and `position-sync`
+ * already answers "what do I hold". The balance a user checks is the fresh
+ * one; only the row in the feed waits.
+ *
+ * The pass itself is cheap now: it reads a wallet the node has mentioned, and
+ * otherwise one whose sweep is due. A wallet nothing happened to costs a row
+ * of SQL. The clock stays at thirty seconds because that is how soon news the
+ * socket brought is acted on.
+ */
+every(
+  "wallet-events",
+  30_000,
+  async () => {
+    let watchNote = "";
+    if (eventStreams !== null) {
+      try {
+        const w = await eventStreams.refresh();
+        if (w.added > 0 || w.dropped > 0) {
+          watchNote = `; watching ${w.watching} addresses, ${w.added} new, ${w.dropped} let go`;
+        }
+      } catch (error) {
+        /* A pass that could not read its own wallets must still read the
+           chain: the addresses already watched are unaffected. */
+        eventsLog.error({ err: error }, "could not bring the watched addresses up to date");
+      }
+    }
+    const s = await syncAllWalletEvents(
+      auth.db,
+      {
+        history: jobs.deps.history,
+        lendingProgram: KAMINO_LENDING_PROGRAM,
+        ...(relay === undefined ? {} : { relayer: relay.signer.address }),
+        ...(deps.basketProvider ? { exitOperations: deps.basketProvider } : {}),
+        ...(fund === undefined ? {} : { fundingDeposits: true }),
+      },
+      eventsPushed,
+    );
+    if (s.written === 0 && s.failed === 0 && watchNote === "") return null;
+    return (
+      `${s.written} rows across ${s.checked}/${s.wallets} wallets` +
+      (s.failed > 0 ? `, ${s.failed} failed` : "") +
+      watchNote
+    );
+  },
+  jobClock(10_000),
+);
 
 /**
  * An hour, because this is the only record of what an account used to be worth
  * and nothing can reconstruct a reading that was never taken. Everything else
  * here can catch up after an outage; this cannot.
  *
- * `every` runs a job as soon as the process starts, so a deploy takes the
- * current hour's reading immediately rather than waiting up to an hour for its
- * first one. The primary key on (user, hour) is what makes that safe.
+ * It runs two minutes after the process starts, so a deploy takes the current
+ * hour's reading at once rather than waiting up to an hour for its first one,
+ * and after position-sync's and wallet-events' first passes rather than on top
+ * of them. The primary key on (user, hour) is what makes a second reading in
+ * one hour safe, and an account it could not read is retried by
+ * `snapshot-retry` while it is still that hour.
  *
- * `read.portfolio` is the same dependency set GET /v1/portfolio reads through,
- * so the chart and the page's headline figure cannot come from different books.
+ * `jobRead.portfolio` is built the way GET /v1/portfolio's dependencies are,
+ * over the jobs' own chain readers, so the chart and the page's headline figure
+ * cannot come from different books.
  */
-every("portfolio-snapshot", 60 * 60 * 1000, async () => {
-  const s = await snapshotAllPortfolios(auth.db, read.portfolio, new Date());
-  if (s.wallets === 0) return null;
-  return `${s.written}/${s.wallets} accounts` + (s.failed > 0 ? `, ${s.failed} failed` : "");
-});
+const missed = missedSnapshots();
+every(
+  "portfolio-snapshot",
+  60 * 60 * 1000,
+  async () => {
+    const now = new Date();
+    const s = await snapshotAllPortfolios(auth.db, jobRead.portfolio, now);
+    missed.missed(now, s.missed);
+    if (s.wallets === 0) return null;
+    return `${s.written}/${s.wallets} accounts` + (s.failed > 0 ? `, ${s.failed} failed` : "");
+  },
+  jobClock(120_000),
+);
+
+/**
+ * Five minutes, and only for accounts the hour's pass could not read, while it
+ * is still that hour. A reading belongs to its hour: waiting for the next pass
+ * is a gap in the chart that nothing fills (five of seventeen accounts, the
+ * hour after the 22 October 2026 deploy).
+ */
+every(
+  "snapshot-retry",
+  5 * 60 * 1000,
+  async () => {
+    const now = new Date();
+    const only = missed.due(now);
+    if (only === null) return null;
+    const s = await snapshotAllPortfolios(auth.db, jobRead.portfolio, now, { only });
+    missed.missed(now, s.missed);
+    return (
+      `${s.written}/${s.wallets} missed accounts taken` + (s.failed > 0 ? `, ${s.failed} still missing` : "")
+    );
+  },
+  jobClock(7 * 60 * 1000),
+);
 
 /**
  * Five minutes, because a loan is the only thing here that can cost somebody
@@ -330,15 +625,21 @@ every("portfolio-snapshot", 60 * 60 * 1000, async () => {
  * A quiet pass says nothing. Someone whose loan is fine does not need a line in
  * the log every five minutes, and a log that scrolls is a log nobody reads.
  */
-every("loan-watch", 5 * 60 * 1000, async () => {
-  const s = await watchAllLoans(auth.db, { ...read.borrow, notifier }, new Date());
-  if (s.alerted === 0 && s.failed === 0) return null;
-  return (
-    `${s.alerted} alerts across ${s.loans} loans, ${s.delivered} delivered` +
-    (s.failed > 0 ? `, ${s.failed} failed` : "")
-  );
-});
+every(
+  "loan-watch",
+  5 * 60 * 1000,
+  async () => {
+    const s = await watchAllLoans(auth.db, { ...jobRead.borrow, notifier }, new Date());
+    if (s.alerted === 0 && s.failed === 0) return null;
+    return (
+      `${s.alerted} alerts across ${s.loans} loans, ${s.delivered} delivered` +
+      (s.failed > 0 ? `, ${s.failed} failed` : "")
+    );
+  },
+  // Four minutes: after the first passes of the jobs that read every wallet, not on top of them.
+  jobClock(240_000),
+);
 
 serve({ fetch: createApp(() => deps, auth, read).fetch, port }, (info) => {
-  console.log(`mercury api listening on :${info.port}`);
+  boot.info({ port: info.port }, "mercury api listening");
 });

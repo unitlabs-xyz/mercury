@@ -1,6 +1,6 @@
 import type { Money, Portfolio } from "@mercury/types";
 import type { Dashboard } from "../api/dashboard";
-import type { Event } from "@mercury/view";
+import { toEvent, type ActivityReceipt, type Event } from "@mercury/view";
 
 /**
  * SAMPLE DATA, FOR LOOKING AT THE DESIGN.
@@ -13,7 +13,24 @@ import type { Event } from "@mercury/view";
  * Everything it does not cover (instruments, logos, market status) still goes
  * to the real API.
  */
-export const SAMPLE = import.meta.env["VITE_SAMPLE"] === "1";
+/*
+ * `import.meta.env.VITE_SAMPLE`, and never `import.meta.env["VITE_SAMPLE"]`.
+ *
+ * Vite substitutes a member expression for a literal at build time, which
+ * folds this constant to `false` and lets Rollup drop every branch below it —
+ * which is what the sentence above promises. Bracket access defeats the
+ * substitution: the comparison stays a runtime read of an object Vite bakes
+ * empty, so the value is still correctly `false`, and not one line of this
+ * file is eliminated.
+ *
+ * That is not hypothetical. It was written with brackets, and a production
+ * build of apps/web carried all 806 lines of the fixtures below — "Bald
+ * Founder Index", "Not Insider Trading", a holding called IITMAGCA — in the
+ * main chunk, readable by anyone who opened devtools on the live beta, under
+ * this very comment claiming the bundler had dropped them. `sample.test.ts`
+ * asserts the member form so it cannot come back.
+ */
+export const SAMPLE = import.meta.env.VITE_SAMPLE === "1";
 /** Local sample runs only: straight past sign-in. A deployed sample build keeps it. */
 export const SAMPLE_NO_LOGIN = SAMPLE && import.meta.env.DEV;
 
@@ -94,9 +111,13 @@ const sampleBaskets: Portfolio["baskets"] = [
 ];
 const basketUsd = sampleBaskets.reduce((sum, b) => sum + Number(b.valueUsd), 0);
 
+/** Earn on, with this much in the vault: about two months at the vault's rate. */
+const inEarn = 1240.5;
+
 const portfolio: Portfolio = {
-  totalValueUsd: (stocks + cash + basketUsd - debt).toFixed(2),
+  totalValueUsd: (stocks + cash + basketUsd + inEarn - debt).toFixed(2),
   cashUsd: cash.toFixed(2),
+  earnUsd: inEarn.toFixed(2),
   basketUsd: basketUsd.toFixed(2),
   debtUsd: debt.toFixed(2),
   debtIsStale: false,
@@ -108,11 +129,285 @@ const portfolio: Portfolio = {
 
 const money: Money = {
   balanceUsd: cash.toFixed(2),
-  yieldApr: "0.041",
-  interestEarnedYtdUsd: "48.20",
+  yieldApr: "0.0408",
+  interestEarnedYtdUsd: "0",
+  earnUsd: inEarn.toFixed(2),
   depositAddress: "7xQmF4d8Vn2pLs9jKcRb3TyWuAeH6gZxMq1NdP4Rk9",
   borrowingPower: { availableUsd: "2700", enabled: true },
 } as Money;
+
+/** GET /v1/earn, in its wire shape: the three vaults the server offers, as Kamino reported them on 17 October 2026. */
+const sampleVault = (
+  address: string,
+  name: string,
+  curator: string | null,
+  kind: "crypto" | "mixed" | "real-world" | null,
+  logo: string | null,
+  blurb: string | null,
+  apy: [string, string, string, string],
+  tvl: string,
+  holders: number,
+) => ({
+  address,
+  name,
+  picked: kind !== null,
+  curator,
+  kind,
+  logo,
+  blurb,
+  apy: apy[0],
+  apy7d: apy[1],
+  apy30d: apy[2],
+  apy365d: apy[3],
+  tvlUsd: tvl,
+  holders,
+  performanceFee: "0.05",
+  managementFee: "0",
+  minDepositUsd: "0.1",
+  full: false,
+});
+/** GET /v1/earn/vaults: Mercury's eight picks, then the rest by size, as Kamino reported them on 18 October 2026. */
+const earnVaults = [
+  sampleVault(
+    "HDsayqAsDWy3QvANGqh2yNraqcD8Fnjgh73Mhb3WRS5E",
+    "Steakhouse USDC",
+    "Steakhouse Financial",
+    "crypto",
+    "steakhouse",
+    "Loans against SOL, Bitcoin and JLP on Kamino's largest markets.",
+    ["0.0388", "0.0535", "0.0520", "0.0470"],
+    "19841759.80",
+    3423,
+  ),
+  sampleVault(
+    "3SMNuqK7m13KorY9gX8DzjQAVXGbhgRVni65Pk6LTBgC",
+    "Solana Mobile USDC Earn Vault",
+    "Solana Mobile",
+    "crypto",
+    "solanamobile",
+    "All in Kamino's main market: loans against SOL and Bitcoin.",
+    ["0.0327", "0.0412", "0.0464", "0.0401"],
+    "1410000",
+    2615,
+  ),
+  sampleVault(
+    "3DBvs2MraKsXoLdSGsQDue3RUQKxM6dp5KWWC6PWtUcg",
+    "Squads USDC",
+    "Squads",
+    "crypto",
+    "squads",
+    "All in Kamino's main market: loans against SOL and Bitcoin.",
+    ["0.0319", "0.0398", "0.0450", "0.0379"],
+    "843100",
+    608,
+  ),
+  sampleVault(
+    "BEEfo7xwgK2ZP13Pxo7qqTPzAteKJmXjVWtMWcXSvbn2",
+    "Steakhouse High Yield USDC",
+    "Steakhouse Financial",
+    "mixed",
+    "steakhouse",
+    "Mostly SOL and Bitcoin loans, with some tokenized funds.",
+    ["0.0377", "0.0471", "0.0499", "0.0591"],
+    "2550000",
+    338,
+  ),
+  sampleVault(
+    "A1USdzqDHmw5oz97AkqAGLxEQZfFjASZFuy4T6Qdvnpo",
+    "Allez USDC",
+    "Allez Labs",
+    "mixed",
+    "allez",
+    "Spread wide: OnRe reinsurance, stablecoin credit and crypto loans.",
+    ["0.0530", "0.0673", "0.0659", "0.0610"],
+    "10680000",
+    904,
+  ),
+  sampleVault(
+    "2TNCzzYJt3uHmpFpqeeJkza4pQUK9xoLa79DJH9AdgGA",
+    "Marinade USD Vault",
+    "Marinade",
+    "mixed",
+    "marinade",
+    "Mostly OnRe reinsurance credit, the rest SOL and Bitcoin loans.",
+    ["0.0517", "0.0601", "0.0643", "0.0556"],
+    "1580000",
+    450,
+  ),
+  sampleVault(
+    "DWSXb18xZApz29vnQpgR2m6MynCT7PznaXt7Ut7M7KaP",
+    "RWA USDC",
+    null,
+    "real-world",
+    null,
+    "Real-world credit through OnRe and Huma.",
+    ["0.0527", "0.0635", "0.0577", "0.0526"],
+    "61270000",
+    1225,
+  ),
+  sampleVault(
+    "EPC2N3AAv84P9TKsnDt2x41p6T7c5vTewBhQbh4RVx4r",
+    "MEV Capital USDC",
+    "MEV Capital",
+    "real-world",
+    "mevcapital",
+    "All in OnRe reinsurance credit.",
+    ["0.0550", "0.0612", "0.0632", "0.0531"],
+    "1100000",
+    127,
+  ),
+  sampleVault(
+    "B5pjfZAiKjyUEuqB2694NHrsjcaM67uuJaWqjzTVtzR6",
+    "Kamino Institutional Commodity Yield",
+    null,
+    null,
+    null,
+    null,
+    ["0.0830", "0.0802", "0.0779", "0.0614"],
+    "52580000",
+    1078,
+  ),
+  sampleVault(
+    "91b1opzHNUQobfLZxGMNYT5qDRKoqV8FdsdQBmH4wBxy",
+    "Kamino Private Credit USDC",
+    null,
+    null,
+    null,
+    null,
+    ["0.0758", "0.0758", "0.0758", "0.0619"],
+    "7280000",
+    66,
+  ),
+  sampleVault(
+    "HJFEPRRRLBfJBfSJaC69r3nMYskViL9Yy1QLLAqjvnW",
+    "Plume x Re7 USDC",
+    null,
+    null,
+    null,
+    null,
+    ["0.0321", "0.0610", "0.0899", "0.0565"],
+    "6330000",
+    164,
+  ),
+  sampleVault(
+    "ADcgKvst9u9qRXgSCxg2eZtqKNYPuMbfqjntaLepxwE5",
+    "Galaxy USDC",
+    null,
+    null,
+    null,
+    null,
+    ["0.0435", "0.0480", "0.0525", "0.0460"],
+    "2060000",
+    15,
+  ),
+  sampleVault(
+    "9E69U4GzWhryRaPe8DYpco6Z9vTZY6gg8w6W2QsBACEj",
+    "USDC Prime",
+    null,
+    null,
+    null,
+    null,
+    ["0.0410", "0.0490", "0.0523", null as unknown as string],
+    "1390000",
+    230,
+  ),
+  sampleVault(
+    "GFiW6edsrtHZd4Vnz2qTSurVasRrgKrXE1ouHNtCVsft",
+    "Gauntlet Frontier",
+    null,
+    null,
+    null,
+    null,
+    ["0.0420", "0.0530", "0.0601", "0.0487"],
+    "310000",
+    103,
+  ),
+  sampleVault(
+    "8VoxRCLSAh791MWpsYYkgbWJoek55hkiU3aHE3VQadBv",
+    "Elaris USDC Optimizer",
+    null,
+    null,
+    null,
+    null,
+    ["0.0830", "0.0850", "0.0886", "0.0829"],
+    "220000",
+    8,
+  ),
+  sampleVault(
+    "7p5PczFqftBcyfgWkozHiVEQEtK9yeDXbXwQFkxenh7C",
+    "Hyperithm USDC Apex",
+    null,
+    null,
+    null,
+    null,
+    ["0.0410", "0.0420", "0.0424", "0.0418"],
+    "210000",
+    7,
+  ),
+];
+/**
+ * A vault still held after it left the list: Kamino could not be read for it,
+ * or it shrank under the bar. Read off the chain, so no size or averages.
+ */
+const leftTheList = {
+  ...sampleVault(
+    "GoneVau1tUSDC1111111111111111111111111111111",
+    "Elaris USDC",
+    "Elaris",
+    null,
+    null,
+    null,
+    ["0.0412", "0", "0", "0"],
+    "0",
+    0,
+  ),
+  apy7d: null,
+  apy30d: null,
+  apy365d: null,
+  offered: false,
+};
+const inLeftTheList = 210.3;
+
+/**
+ * GET /v1/earn: $1,240.50 in all, most of it in Steakhouse and the rest in a
+ * vault no longer listed. Set VITE_SAMPLE_EARN=0 to see the page before any deposit.
+ */
+const earning = import.meta.env.VITE_SAMPLE_EARN !== "0";
+const earn = {
+  selected: earnVaults[0]!.address,
+  holdings: earning
+    ? [
+        { ...earnVaults[0]!, balanceUsd: (inEarn - inLeftTheList).toFixed(2), earnedUsd: "8.42" },
+        { ...leftTheList, balanceUsd: inLeftTheList.toFixed(2), earnedUsd: "0" },
+      ]
+    : [],
+  balanceUsd: earning ? inEarn.toFixed(2) : "0",
+  earnedUsd: earning ? "8.42" : "0",
+  apy: earning ? earnVaults[0]!.apy : null,
+  walletUsd: cash.toFixed(2),
+  // As if the wording changed since the last deposit: the next one asks again, which is the state to review.
+  riskAccepted: false,
+};
+
+/** GET /v1/earn/vaults/:address: a month of daily rates around 4–6%, and where it lends. */
+const earnHistory = (path: string) => {
+  const seed = (path.charCodeAt(16) % 7) / 2;
+  const days =
+    { "1M": 30, "3M": 90, "1Y": 365 }[new URLSearchParams(path.split("?")[1] ?? "").get("range") ?? "1M"] ??
+    30;
+  return {
+    points: Array.from({ length: days }, (_, i) => ({
+      at: new Date(Date.now() - (days - i) * 86_400_000).toISOString(),
+      apy: (0.047 + 0.009 * Math.sin(i / 4 + seed) + 0.004 * Math.sin(i / 1.7 + seed * 2)).toFixed(4),
+      tvlUsd: "19841759.80",
+    })),
+    allocation: [
+      { market: "7u3HeH", name: "SOL/BTC", share: "0.772" },
+      { market: "DxXdAy", name: "JLP", share: "0.217" },
+      { market: "GMqmFy", name: "Bitcoin", share: "0.011" },
+    ],
+  };
+};
 
 /** GET /v1/borrow, in its wire shape: 3 SPYx pledged, $1,988.23 owed, healthy. */
 const row = (ticker: string, ltv: number, lt: number, price: number, deposited: number, free: number) => ({
@@ -153,6 +448,15 @@ const borrow = {
   poolAvailableUsd: "538408.73",
   borrowApy: "0.0578",
   obligation: "SampleObligation11111111111111111111111111",
+  // Opened already, so Mercury has nothing left to pay for it and the sheet shows no setup chip.
+  setupCostUsd: null,
+  // $1,975 lent and $13.47 of interest since, in USDC; Kamino values the USDC at $0.99988.
+  owedUsdc: "1988.468616",
+  principalUsdc: "1975",
+  interestUsdc: "13.468616",
+  // What is owed and an hour of interest at 5.78%, up to the micro-USDC.
+  closeLoanUsdc: "1988.481737",
+  minPositionUsd: "0.01",
   collateral: [
     { ...row("cbBTC", 0.75, 0.8, 84_720, 0.07, 0), isStock: false },
     row("SPY", 0.73, 0.75, 664.22, 3, 2.998),
@@ -204,97 +508,229 @@ const SOL = "So11111111111111111111111111111111111111112";
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const xstock = (symbol: string) => `https://xstocks-metadata.backed.fi/logos/tokens/${symbol}.png`;
 
-export const SAMPLE_EVENTS: Event[] = [
+/**
+ * The sample feed, as the API sends it, with the receipt behind each row.
+ *
+ * Kept as wire rows rather than screen events so sample mode runs the same
+ * mapping a real feed does — `toEvent` for the list, `receiptOf` for a row
+ * opened — and a broken one shows in design review rather than in production.
+ */
+const at = (offset: number, time = "14:32") => `${day(offset)}T${time}:00.000Z`;
+const FRIEND = "FMVHP1xw6ZHB9zLGyrJeeAvEzCBgouH8bPzdkYqq2C5W";
+/** A signature-shaped string, distinct per row. Sample mode never sends one anywhere. */
+const sampleSig = (n: number) =>
+  `${n}MRg8vcaYzjDoU1ZBuMgCncMQe5DSUPeVvDc4wTXKQatxWoTeDuAMzWz7SEyLj39bFWmaVQZRDiHwersgCVT4bw`;
+
+/** One pledge-and-borrow: both of its rows open the same receipt. */
+const sampleLoan: ActivityReceipt["detail"] = {
+  type: "loan",
+  legs: [
+    { kind: "pledge", usdAmount: null, ticker: "SPY", tokens: "5.95" },
+    { kind: "borrow", usdAmount: "1975", ticker: "SPY", tokens: null },
+  ],
+  borrowApy: "0.058",
+  debtAfterUsd: "1975",
+  collateralAfterUsd: "4115.02",
+  openedAccount: true,
+  interestPaidUsd: null,
+};
+
+const SAMPLE_RECEIPTS: ActivityReceipt[] = [
   {
-    date: day(0),
-    kind: "receive",
-    title: "Added cash",
-    sub: "",
-    amount: "$250.00",
-    flow: "in",
-    mint: USDC,
-    details: [],
+    item: {
+      id: "s-deposit",
+      kind: "transfer_in",
+      occurredAt: at(0, "15:10"),
+      title: "Added cash",
+      subtitle: "From Base · cbBTC",
+      amountUsd: "250",
+      txSignature: sampleSig(1),
+      mint: USDC,
+      logoUrl: null,
+    },
+    detail: {
+      type: "deposit",
+      fromChain: "Base",
+      fromToken: "cbBTC",
+      mercuryFeeUsd: "0.63",
+      sourceTx: "0x8f2c41d07be3a95c6f1e0d2b7a4c9e81f3d5b6a7c8e9f0a1b2c3d4e5f6a7b8c9",
+    },
   },
   {
-    date: day(0),
-    kind: "receive",
-    title: "Received SOL",
-    sub: "",
-    amount: "$2.31",
-    flow: "in",
-    mint: SOL,
-    details: [],
+    item: {
+      id: "s-sol",
+      kind: "transfer_in",
+      occurredAt: at(0, "11:02"),
+      title: "Received SOL",
+      subtitle: "0.0154 SOL",
+      amountUsd: null,
+      txSignature: sampleSig(2),
+      mint: SOL,
+      logoUrl: null,
+    },
+    detail: { type: "transfer", counterparty: FRIEND, accountSetupUsd: null },
   },
   {
-    date: day(0),
-    kind: "buy",
-    title: "Bought SpaceX",
-    sub: "0.0335 shares at $149.17",
-    amount: "$5.00",
-    flow: "out",
-    logo: xstock("SPCXx"),
-    details: [],
+    item: {
+      id: "s-buy-spacex",
+      kind: "buy",
+      occurredAt: at(0, "10:41"),
+      title: "Bought SpaceX",
+      subtitle: "0.03191 shares at $149.17",
+      amountUsd: "5",
+      txSignature: sampleSig(3),
+      mint: "SPCXxSample1111111111111111111111111111111",
+      logoUrl: xstock("SPCXx"),
+    },
+    detail: {
+      type: "trade",
+      side: "buy",
+      ticker: "SPCX",
+      shares: "0.03191",
+      pricePerShare: "149.17",
+      referencePricePerShare: "149.01",
+      sharesUsd: "4.76",
+      mercuryFeeUsd: "0.03",
+      networkFeeUsd: "0.21",
+      realisedPnlUsd: null,
+      issuer: "backed",
+      route: ["Meteora DLMM"],
+    },
   },
   {
-    date: day(0),
-    kind: "queued",
-    title: "Order queued",
-    sub: "",
-    amount: "$100.00",
-    flow: "out",
-    pending: true,
-    details: [],
+    item: {
+      id: "s-queued",
+      kind: "queued",
+      occurredAt: at(0, "09:30"),
+      title: "Order queued",
+      subtitle: null,
+      // Money that will leave when it fills: the sign is what says so.
+      amountUsd: "-100",
+      txSignature: null,
+      mint: null,
+      logoUrl: null,
+    },
+    detail: null,
   },
   {
-    date: day(-1),
-    kind: "buy",
-    title: "Bought Meta",
-    sub: "",
-    amount: "$500.00",
-    flow: "out",
-    logo: xstock("METAx"),
-    details: [],
+    item: {
+      id: "s-buy-meta",
+      kind: "buy",
+      occurredAt: at(-1, "16:05"),
+      title: "Bought Meta",
+      subtitle: "0.673725 shares at $738.12",
+      amountUsd: "500",
+      txSignature: sampleSig(4),
+      mint: "METAxSample1111111111111111111111111111111",
+      logoUrl: xstock("METAx"),
+    },
+    detail: {
+      type: "trade",
+      side: "buy",
+      ticker: "META",
+      shares: "0.673725",
+      pricePerShare: "738.12",
+      referencePricePerShare: "739.4",
+      sharesUsd: "497.29",
+      mercuryFeeUsd: "2.5",
+      networkFeeUsd: "0.21",
+      realisedPnlUsd: null,
+      issuer: "ondo",
+      route: ["Raydium", "Orca"],
+    },
   },
   {
-    date: day(-1),
-    kind: "send",
-    title: "Sent USDC",
-    sub: "",
-    amount: "$250.00",
-    flow: "out",
-    mint: USDC,
-    details: [],
+    item: {
+      id: "s-sell-tsla",
+      kind: "sell",
+      occurredAt: at(-1, "13:18"),
+      title: "Sold Tesla",
+      subtitle: "0.25 shares at $431.20",
+      amountUsd: "107.26",
+      txSignature: sampleSig(5),
+      mint: "TSLAxSample1111111111111111111111111111111",
+      logoUrl: xstock("TSLAx"),
+    },
+    detail: {
+      type: "trade",
+      side: "sell",
+      ticker: "TSLA",
+      shares: "0.25",
+      pricePerShare: "431.2",
+      referencePricePerShare: "431.05",
+      sharesUsd: "107.8",
+      mercuryFeeUsd: "0.54",
+      networkFeeUsd: "0",
+      realisedPnlUsd: "12.4",
+      issuer: "backed",
+      route: ["Meteora DLMM"],
+    },
   },
   {
-    date: day(-1),
-    kind: "interest",
-    title: "Interest paid",
-    sub: "",
-    amount: "$12.42",
-    flow: "in",
-    details: [],
+    item: {
+      id: "s-send",
+      kind: "transfer_out",
+      occurredAt: at(-1, "10:12"),
+      title: "Sent cash",
+      subtitle: "Plus $0.25 recipient account setup",
+      amountUsd: "250",
+      txSignature: sampleSig(6),
+      mint: USDC,
+      logoUrl: null,
+    },
+    detail: { type: "transfer", counterparty: FRIEND, accountSetupUsd: "0.25" },
   },
   {
-    date: day(-3),
-    kind: "borrow",
-    title: "Borrowed $2,500.00 against SPYx",
-    sub: "",
-    amount: "$2,500.00",
-    flow: "in",
-    logo: xstock("SPYx"),
-    details: [],
+    item: {
+      id: "s-dividend",
+      kind: "dividend",
+      occurredAt: at(-2, "08:00"),
+      title: "SPY dividend",
+      subtitle: "Paid as 0.0118 shares",
+      amountUsd: "8.16",
+      txSignature: null,
+      mint: null,
+      logoUrl: null,
+    },
+    detail: null,
   },
   {
-    date: day(-3),
-    kind: "pledge",
-    title: "Pledged 3.85 SPYx",
-    sub: "Held by Kamino as collateral",
-    amount: null,
-    flow: null,
-    logo: xstock("SPYx"),
-    details: [],
+    item: {
+      id: "s-borrow",
+      kind: "borrow",
+      occurredAt: at(-3, "12:44"),
+      title: "Borrowed USDC",
+      subtitle: "Against SPY",
+      amountUsd: "1975",
+      txSignature: sampleSig(7),
+      mint: USDC,
+      logoUrl: null,
+    },
+    detail: sampleLoan,
   },
-] as Event[];
+  {
+    item: {
+      id: "s-pledge",
+      kind: "pledge",
+      occurredAt: at(-3, "12:44"),
+      title: "Added collateral",
+      subtitle: "5.95 SPY",
+      amountUsd: null,
+      txSignature: sampleSig(7),
+      mint: "SPYxSample11111111111111111111111111111111",
+      logoUrl: xstock("SPYx"),
+    },
+    detail: sampleLoan,
+  },
+];
+
+export const SAMPLE_EVENTS: Event[] = SAMPLE_RECEIPTS.map((r) => ({
+  ...toEvent(r.item),
+  ...(r.item.kind === "queued" ? { pending: true } : {}),
+}));
+
+const sampleReceipt = (id: string): ActivityReceipt | undefined =>
+  SAMPLE_RECEIPTS.find((r) => r.item.id === id);
 
 /** The last month of account value, ending at the design's +$547.62. */
 const series = (n: number, stepMs: number): { at: string; valueUsd: string }[] => {
@@ -421,6 +857,11 @@ const quote = (body: string | undefined) => {
     })
     .sort((a, b) => (side === "buy" ? 1 : -1) * (Number(a.pricePerShare) - Number(b.pricePerShare)));
   const best = offers.find((o) => o.viable) ?? offers[0]!;
+  /* The server's charge, roughly: 0.5% of the worth, rounded down to the cent, and a cent of network. */
+  const gross = Number(best.filledShares) * Number(best.pricePerShare);
+  const worth = side === "buy" ? amount : gross;
+  const mercury = Math.floor(worth * 0.5) / 100;
+  const total = mercury + 0.01;
   return {
     decision: {
       kind: "execute",
@@ -436,9 +877,15 @@ const quote = (body: string | undefined) => {
       premium: (Number(best.pricePerShare) / fair - 1).toFixed(6),
       warning: null,
     },
-    fee: { usdc: "0", lamports: 0 },
-    investable: null,
-    proceeds: side === "sell" ? (Number(best.filledShares) * Number(best.pricePerShare)).toFixed(2) : null,
+    fee: {
+      usdc: total.toFixed(2),
+      lamports: 5_000,
+      network: "0.01",
+      mercury: mercury.toFixed(2),
+      mercuryBps: 50,
+    },
+    investable: side === "buy" ? (amount - total).toFixed(2) : null,
+    proceeds: side === "sell" ? (gross - total).toFixed(2) : null,
   };
 };
 
@@ -518,17 +965,226 @@ const basketRoute = (route: string) => {
   return { activity: [] };
 };
 
+/**
+ * The deposit picker, which otherwise cannot be looked at without a backend
+ * that has a Relay key.
+ *
+ * The artwork urls are the real ones — the chain marks come from Relay's CDN
+ * and the token logos from CoinGecko, both public — because the thing most
+ * worth checking here is how real logos sit at this size, and placeholders
+ * would check the placeholder path instead. One token deliberately has none,
+ * so the lettered fallback is on screen rather than only in a test.
+ */
+const relayIcon = (chainId: number) => `https://assets.relay.link/icons/${chainId}/light.png`;
+const coin = (id: string) => `https://coin-images.coingecko.com/coins/images/${id}`;
+
+const SAMPLE_CHAINS = [
+  { chainId: 792703809, name: "Solana", vmType: "svm" },
+  { chainId: 8453, name: "Base", vmType: "evm" },
+  { chainId: 1, name: "Ethereum", vmType: "evm" },
+  { chainId: 42161, name: "Arbitrum", vmType: "evm" },
+  { chainId: 10, name: "Optimism", vmType: "evm" },
+  { chainId: 137, name: "Polygon", vmType: "evm" },
+  { chainId: 56, name: "BNB Chain", vmType: "evm" },
+  { chainId: 43114, name: "Avalanche", vmType: "evm" },
+  { chainId: 130, name: "Unichain", vmType: "evm" },
+].map((c) => ({ ...c, iconUrl: relayIcon(c.chainId) }));
+
+const sampleToken = (
+  chainId: number,
+  address: string,
+  symbol: string,
+  name: string,
+  decimals: number,
+  logoUrl: string | null,
+) => {
+  const chain = SAMPLE_CHAINS.find((c) => c.chainId === chainId)!;
+  return {
+    chainId,
+    chainName: chain.name,
+    chainIconUrl: chain.iconUrl,
+    vmType: chain.vmType,
+    address,
+    symbol,
+    name,
+    decimals,
+    logoUrl,
+    /* The server's rule, roughly: 0.3% on anything but USDC. The burn address
+       stands in for the recipient, so the live preview quote can still be asked. */
+    appFee: symbol === "USDC" ? null : { recipient: "0x000000000000000000000000000000000000dEaD", bps: 30 },
+  };
+};
+
+const SAMPLE_TOKENS = [
+  sampleToken(792703809, USDC, "USDC", "USD Coin", 6, coin("6319/large/usdc.png?1696506694")),
+  sampleToken(792703809, SOL, "SOL", "Solana", 9, coin("4128/large/solana.png?1718769756")),
+  sampleToken(
+    792703809,
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    "USDT",
+    "Tether",
+    6,
+    coin("325/large/Tether.png?1696501661"),
+  ),
+  sampleToken(
+    8453,
+    "0x0000000000000000000000000000000000000000",
+    "ETH",
+    "Ether",
+    18,
+    coin("279/large/ethereum.png?1696501628"),
+  ),
+  sampleToken(
+    8453,
+    "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "USDC",
+    "USD Coin",
+    6,
+    coin("6319/large/usdc.png?1696506694"),
+  ),
+  sampleToken(8453, "0x4ed4e862860bed51a9570b96d89af5e1b0efefed", "DEGEN", "Degen", 18, null),
+  sampleToken(
+    1,
+    "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+    "USDC",
+    "USD Coin",
+    6,
+    coin("6319/large/usdc.png?1696506694"),
+  ),
+  sampleToken(
+    1,
+    "0x0000000000000000000000000000000000000000",
+    "ETH",
+    "Ether",
+    18,
+    coin("279/large/ethereum.png?1696501628"),
+  ),
+  sampleToken(
+    42161,
+    "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    "USDC",
+    "USD Coin",
+    6,
+    coin("6319/large/usdc.png?1696506694"),
+  ),
+  sampleToken(
+    137,
+    "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359",
+    "USDC",
+    "USD Coin",
+    6,
+    coin("6319/large/usdc.png?1696506694"),
+  ),
+  sampleToken(
+    56,
+    "0x55d398326f99059ff775485246999027b3197955",
+    "USDT",
+    "Tether",
+    18,
+    coin("325/large/Tether.png?1696501661"),
+  ),
+];
+
+/** The same search the server does, so the panel behaves as it will in production. */
+const sampleTokens = (path: string) => {
+  const params = new URLSearchParams(path.split("?")[1] ?? "");
+  const q = (params.get("q") ?? "").trim().toLowerCase();
+  const chainId = params.get("chainId");
+  const tokens = SAMPLE_TOKENS.filter(
+    (t) =>
+      (chainId === null || t.chainId === Number(chainId)) &&
+      (q.length === 0 ||
+        t.symbol.toLowerCase().includes(q) ||
+        t.name.toLowerCase().includes(q) ||
+        t.chainName.toLowerCase().includes(q)),
+  );
+  return { tokens };
+};
+
+/**
+ * The inbox, kept in memory so the bell can be tried: reading an item or
+ * marking all of them changes what the next request answers. A reload starts
+ * it over. The first two point at sample receipts so a click opens one.
+ */
+const sampleInbox = (() => {
+  const item = (id: string) => SAMPLE_RECEIPTS.find((r) => r.item.id === id)!.item;
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+  return [
+    {
+      id: "n-deposit",
+      kind: "money_in",
+      createdAt: ago(4),
+      readAt: null as string | null,
+      activity: item("s-deposit"),
+    },
+    {
+      id: "n-dividend",
+      kind: "dividend",
+      createdAt: ago(180),
+      readAt: null as string | null,
+      activity: item("s-dividend"),
+    },
+    {
+      id: "n-loan",
+      kind: "loan_alert",
+      createdAt: ago(60 * 26),
+      readAt: null as string | null,
+      activity: {
+        id: "s-loan-alert",
+        kind: "loan_alert",
+        occurredAt: ago(60 * 26),
+        title: "Your loan is past its safe limit",
+        subtitle: "Repay some or add collateral to stay clear of liquidation.",
+        amountUsd: null,
+        txSignature: null,
+        mint: null,
+        logoUrl: null,
+      },
+    },
+  ];
+})();
+
+const inboxResponse = (route: string, body?: string): unknown | undefined => {
+  const unread = () => sampleInbox.filter((n) => n.readAt === null).length;
+  if (route === "/v1/notifications") return { items: sampleInbox, unread: unread() };
+  if (route === "/v1/notifications/unread") return { unread: unread() };
+  const now = new Date().toISOString();
+  if (route === "/v1/notifications/read-all") {
+    const upTo = (JSON.parse(body ?? "{}") as { upTo?: string }).upTo ?? now;
+    for (const n of sampleInbox) if (n.readAt === null && n.createdAt <= upTo) n.readAt = now;
+    return null;
+  }
+  const read = /^\/v1\/notifications\/([^/]+)\/read$/.exec(route);
+  if (read) {
+    const n = sampleInbox.find((x) => x.id === decodeURIComponent(read[1]!));
+    if (n && n.readAt === null) n.readAt = now;
+    return null;
+  }
+  return undefined;
+};
+
 export const sampleResponse = (path: string, body?: string): unknown | undefined => {
   const route = path.split("?")[0] ?? path;
+  const inbox = inboxResponse(route, body);
+  if (inbox !== undefined) return inbox;
   if (route === "/v1/portfolio") return portfolio;
   if (route === "/v1/money") return money;
   if (route === "/v1/borrow") return borrow;
+  if (route === "/v1/earn") return earn;
+  if (route === "/v1/earn/risk") return { accepted: "2026-10-22" };
+  if (route === "/v1/earn/vaults") return { vaults: earnVaults };
+  if (route.startsWith("/v1/earn/vaults/")) return earnHistory(path);
   if (route === "/v1/quote") return quote(body);
   const basket = basketRoute(route);
   if (basket !== undefined) return basket;
   if (route.startsWith("/v1/portfolio/exposure/"))
     return exposure(decodeURIComponent(route.split("/").at(-1) ?? ""));
   if (route === "/v1/activity") return { items: [], nextCursor: null };
+  if (route.startsWith("/v1/activity/"))
+    return sampleReceipt(decodeURIComponent(route.split("/").at(-1) ?? ""));
+  if (route === "/v1/money/fund/sources") return { chains: SAMPLE_CHAINS, minimumUsd: "10" };
+  if (route === "/v1/money/fund/tokens") return sampleTokens(path);
+  if (route === "/v1/money/fund/intents") return { intents: [] };
   if (route === "/v1/portfolio/history") {
     const range = new URLSearchParams(path.split("?")[1] ?? "").get("range") ?? "1D";
     return { range, points: SAMPLE_HISTORY[range] ?? SAMPLE_HISTORY["1D"] };
