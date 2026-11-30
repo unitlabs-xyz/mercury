@@ -11,6 +11,7 @@ export const AppShell = ({
   aside,
   actions,
   quiet = false,
+  loanAlert = true,
   children,
 }: {
   current: NavKey;
@@ -19,6 +20,8 @@ export const AppShell = ({
   actions?: ReactNode;
   /** The top bar already names the page; a dashboard leads with its figures instead of repeating it. */
   quiet?: boolean;
+  /** The loan's alarm above the page. Off where the page leads with its own figures and shows the loan itself. */
+  loanAlert?: boolean;
   children: ReactNode;
 }) => (
   <AuthProvider>
@@ -29,7 +32,7 @@ export const AppShell = ({
       {/* The bottom padding clears the floating feedback button. */}
       <main className="px-5 pt-6 pb-24 sm:px-10">
         <div className="mx-auto w-full max-w-[1440px]">
-          <LoanAlert />
+          {loanAlert && <LoanAlert />}
           {quiet ? (
             <h1 className="sr-only">{title}</h1>
           ) : (

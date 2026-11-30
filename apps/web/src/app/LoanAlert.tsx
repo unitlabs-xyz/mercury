@@ -1,20 +1,9 @@
 import { Link } from "react-router-dom";
-import {
-  STAGES,
-  STAGE_LABEL,
-  alarmFor,
-  fallUntil,
-  otherAlarmLine,
-  otherAlarms,
-  usd,
-  type Alarm,
-  type OtherAlarm,
-} from "@mercury/view";
+import { STAGES, STAGE_LABEL, alarmFor, fallUntil, usd, type Alarm } from "@mercury/view";
 import { useActingWallet } from "../api/acting-wallet";
 import { useBorrow, type Health } from "../api/borrow";
-import { usePortfolioSummary } from "../api/hooks";
 import { walletName } from "../api/wallets";
-import { Alert, ChevronRight } from "../ui/icons";
+import { Alert } from "../ui/icons";
 
 /**
  * The loan's alarm, on every screen while it matters. A margin call should not
@@ -23,28 +12,19 @@ import { Alert, ChevronRight } from "../ui/icons";
  *
  * The chosen wallet's loan gets the whole of it: where the loan is on the road
  * from healthy to a sale, how far a fall would take it to the next stage, and
- * the repayment that walks it back. A loan in trouble in any other wallet gets
- * a line of its own and a way to go to it, so looking at one wallet, or at all
- * of them, never hides another's margin call.
+ * the repayment that walks it back.
  */
 export const LoanAlert = () => {
-  const { acting, choose, linked } = useActingWallet();
+  const { acting } = useActingWallet();
   const borrow = useBorrow();
-  const summary = usePortfolioSummary(linked.length > 0);
 
   const owner = acting.kind === "linked" ? walletName(acting.wallet) : null;
   const alarm = borrow.data ? alarmFor(borrow.data, owner) : null;
-  const shown =
-    acting.kind === "all" ? null : acting.kind === "linked" ? acting.wallet.id : (acting.wallet?.id ?? null);
-  const others = summary.data ? otherAlarms(summary.data.wallets, shown, walletName) : [];
-  if (alarm === null && others.length === 0) return null;
+  if (alarm === null) return null;
 
   return (
     <div className="mb-4 flex flex-col gap-2">
-      {alarm && <ChosenAlarm alarm={alarm} />}
-      {others.map((o) => (
-        <OtherLine key={o.id} alarm={o} onGo={() => choose(o.isPrimary ? null : o.id)} />
-      ))}
+      <ChosenAlarm alarm={alarm} />
     </div>
   );
 };
@@ -171,27 +151,5 @@ const Road = ({ alarm }: { alarm: Alarm }) => {
         );
       })}
     </ol>
-  );
-};
-
-/** Another wallet's loan in trouble: whose, how bad, and a way to go to it. */
-const OtherLine = ({ alarm, onGo }: { alarm: OtherAlarm; onGo: () => void }) => {
-  const tone = TONE[alarm.health === "over_limit" ? "warn" : "down"];
-  return (
-    <div
-      role={alarm.health === "over_limit" ? "status" : "alert"}
-      className={`flex flex-wrap items-center gap-3 rounded-xl border px-4 py-2.5 ${tone.box}`}
-    >
-      <span aria-hidden className={`size-2 shrink-0 rounded-full ${STAGE_DOT[alarm.health]}`} />
-      <p className={`min-w-0 flex-1 text-[13px] font-medium ${tone.ink}`}>{otherAlarmLine(alarm)}</p>
-      <button
-        type="button"
-        onClick={onGo}
-        className="flex shrink-0 items-center gap-1 rounded-lg bg-white/70 px-3 py-1.5 text-[12px] font-semibold text-ds-ink transition-colors hover:bg-white"
-      >
-        Go to {alarm.isPrimary ? "Mercury" : alarm.name}
-        <ChevronRight className="size-3" />
-      </button>
-    </div>
   );
 };

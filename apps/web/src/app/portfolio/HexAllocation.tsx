@@ -205,7 +205,7 @@ export const HexAllocation = ({ slices, total }: { slices: readonly Slice[]; tot
 };
 
 /** The 8 × 10 arrow from the design: green up, red down. */
-const Move = ({ up }: { up: boolean }) => (
+export const Move = ({ up }: { up: boolean }) => (
   <svg viewBox="0 0 10 12" width={10} height={12} fill="none" aria-label={up ? "up today" : "down today"}>
     <g
       stroke={up ? "var(--color-ds-up)" : "var(--color-ds-fall)"}

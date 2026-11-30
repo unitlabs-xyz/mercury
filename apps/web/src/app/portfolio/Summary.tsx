@@ -102,12 +102,15 @@ export const HeaderFigure = ({
   tone,
   size = "lg",
   loading = false,
+  bare = false,
 }: {
   label: string;
   value: ReactNode;
   sub?: ReactNode;
   tone?: "up" | "down" | "warn" | undefined;
   size?: "lg" | "md";
+  /** The label and the figure alone: no line under it, while loading either. */
+  bare?: boolean;
   /**
    * The figure is not known yet. The label still is, so it stays: these six
    * read as a set, and an em-dash beside a pulsing net worth said "nothing
@@ -123,9 +126,11 @@ export const HeaderFigure = ({
       <dd className="mt-[7px]">
         <Skeleton className={size === "md" ? "h-[23px] w-20" : "h-6 w-24"} />
       </dd>
-      <dd className={size === "md" ? "mt-1.5" : "mt-[11px]"}>
-        <Skeleton className="h-4 w-28" />
-      </dd>
+      {!bare && (
+        <dd className={size === "md" ? "mt-1.5" : "mt-[11px]"}>
+          <Skeleton className="h-4 w-28" />
+        </dd>
+      )}
     </div>
   ) : (
     <div className="min-w-0">
@@ -144,7 +149,7 @@ export const HeaderFigure = ({
       >
         {value}
       </dd>
-      {sub && (
+      {sub && !bare && (
         <dd
           // A 16px line so descenders (the g of "borrowing") are not clipped by the
           // truncation; 2px less above keeps the text where it was. On a phone's
@@ -206,8 +211,6 @@ export const earnSub = (inEarn: number, stale: boolean) => {
 export const AccountHeader = ({
   m,
   dash,
-  inEarn,
-  earnIsStale = false,
   failed = false,
   together = false,
   calculating = false,
@@ -221,10 +224,6 @@ export const AccountHeader = ({
   calculating?: boolean;
   /** A linked wallet: what it holds can be moved into the Mercury wallet. */
   movable?: boolean;
-  /** Cash in the Earn vault. Not in `m.cash`, which is what can be spent now. */
-  inEarn: number;
-  /** Kamino could not be read, so `inEarn` is the last hourly reading. */
-  earnIsStale?: boolean;
   /** The refresh failed. The banner above says so; these figures must not
       pulse as though an answer were still coming. */
   failed?: boolean;
@@ -274,53 +273,41 @@ export const AccountHeader = ({
           m && m.basketUsd > 0 ? "xl:pl-10" : "xl:pl-[85px]"
         }`}
       >
+        <HeaderFigure bare label="Holdings" loading={waiting} value={m ? usd(m.stocks) : "—"} />
         <HeaderFigure
-          label="Holdings"
-          loading={waiting}
-          value={m ? usd(m.stocks) : "—"}
-          sub={m ? `${m.rows.length} position${m.rows.length === 1 ? "" : "s"}` : undefined}
-        />
-        <HeaderFigure
+          bare
           label="Stock P&L"
           loading={waiting}
           value={calculating ? "Calculating…" : m ? usdSigned(m.costBasis > 0 ? m.marketReturnUsd : 0) : "—"}
-          sub={calculating ? "Reading this wallet's past for what you paid" : m ? stockPnlSub(m) : undefined}
           tone={!calculating && m && m.costBasis > 0 ? (m.marketReturnUsd < 0 ? "down" : "up") : undefined}
         />
         {/* Only for an account that holds one. A basket's return is a total
             and cannot join the stacked figure beside it, so it gets its own. */}
         {m && m.basketUsd > 0 && (
           <HeaderFigure
+            bare
             label="Baskets"
             value={usd(m.basketUsd)}
-            sub={basketPnlSub(m)}
             /* No tone: this is what the baskets are worth, not what they made.
                Tinted by the return's sign, $3.99 down four cents was printed in
-               the loss colour and read as a negative balance. The figures that
-               carry a tone are the ones that carry a sign — the line below
-               already says −$0.04. */
+               the loss colour and read as a negative balance. */
           />
         )}
+        <HeaderFigure bare label="Cash" loading={waiting} value={m ? usd(m.cash) : "—"} />
         <HeaderFigure
-          label="Cash"
-          loading={waiting}
-          value={m ? usd(m.cash) : "—"}
-          sub={earnSub(inEarn, earnIsStale)}
-        />
-        <HeaderFigure
+          bare
           label="Borrowed"
           loading={waiting}
           value={m ? usd(m.borrowed) : "—"}
-          sub={m ? borrowedSub(m, together) : undefined}
           tone={m ? borrowedTone(m, together) : undefined}
         />
         <HeaderFigure
+          bare
           label="Card due"
           /* `card` null is a real answer — "No card yet". Only an absent
              dashboard is unknown, so only that pulses. */
           loading={dash === undefined}
           value={card ? usd(card.statementBalanceUsd) : "—"}
-          sub={card ? (owes ? relDay(card.statementDue) : "Nothing due") : "No card yet"}
           tone={
             owes && !card.autopay && ["today", "tomorrow"].includes(relDay(card.statementDue))
               ? "warn"

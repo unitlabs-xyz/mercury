@@ -7,21 +7,17 @@ import { Alert } from "../ui/icons";
 import { AppShell } from "./AppShell";
 import { Borrowing } from "./portfolio/Borrowing";
 import { CardPanel } from "./portfolio/CardPanel";
-import { Recent, Upcoming } from "./portfolio/Feed";
 import { Holdings, type BasketHolding } from "./portfolio/Holdings";
 import { useBasketReturns, useBasketTemplates } from "../api/baskets";
 import { USDC_ASSET_ID } from "@mercury/view";
 import { AssetIcon } from "./baskets/AssetIcon";
 import { displayBasketName } from "./baskets/catalog";
 import { useModel } from "./portfolio/model";
-import { AllWalletLoans, WalletsOverview } from "./portfolio/Wallets";
+import { AllWalletLoans } from "./portfolio/Wallets";
+import { WalletSplit } from "./portfolio/WalletSplit";
 import { LinkPrompt } from "./settings/LinkPrompt";
 import { useActingWallet } from "../api/acting-wallet";
-import { walletName } from "../api/wallets";
-import { MoveBanner } from "./move/MoveBanner";
-import { OutsideBaskets } from "./move/OutsideBaskets";
 import { AccountHeader, Allocation, Performance } from "./portfolio/Summary";
-import { useEvents } from "./useEvents";
 import type { Range } from "./ValueChart";
 import { Welcome } from "./Welcome";
 
@@ -101,7 +97,6 @@ export const Portfolio = () => {
       )),
   }));
   const credit = useCreditMarket();
-  const { events, loading: eventsLoading } = useEvents();
 
   const borrow = useBorrow();
   const { acting, linked } = useActingWallet();
@@ -112,11 +107,9 @@ export const Portfolio = () => {
     summary.data?.wallets.find((w) => w.id === acting.wallet.id)?.history === "calculating";
   const m = useModel(portfolio.data, universe.data, credit.data, dash.data, borrow.data);
   const failed = portfolio.isError;
-  const inEarn = Number(portfolio.data?.earnUsd ?? 0);
-  const earnIsStale = portfolio.data?.earnIsStale === true;
 
   return (
-    <AppShell current="portfolio" title="Portfolio" quiet>
+    <AppShell current="portfolio" title="Portfolio" quiet loanAlert={false}>
       <Welcome />
 
       {failed && (
@@ -138,24 +131,13 @@ export const Portfolio = () => {
       )}
 
       <div className="flex flex-col gap-4 md:gap-6">
-        {/* 1 — every wallet together, once anything is linked; until then, the way to link one. */}
-        <WalletsOverview />
+        {/* 1 — with only the Mercury wallet, the way to link another. */}
         <LinkPrompt />
-
-        {/* A linked wallet: the light reminder that the Mercury wallet is one tap. */}
-        {acting.kind === "linked" && (
-          <MoveBanner walletId={acting.wallet.id} name={walletName(acting.wallet)} />
-        )}
-
-        {/* A linked wallet's baskets made outside Mercury, and the way to bring them in. */}
-        {acting.kind === "linked" && <OutsideBaskets name={walletName(acting.wallet)} />}
 
         {/* 2 — the account, and what you can do with it. */}
         <AccountHeader
           m={m}
           dash={dash.data}
-          inEarn={inEarn}
-          earnIsStale={earnIsStale}
           failed={failed}
           together={acting.kind === "all"}
           calculating={calculating}
@@ -163,16 +145,12 @@ export const Portfolio = () => {
         />
 
         <div className="grid grid-cols-1 items-start gap-4 md:gap-6 xl:grid-cols-[minmax(0,1fr)_416px]">
-          {/* 3 — what you own, then how it has moved and where it sits. */}
+          {/* 3 — what you own. */}
           <div className="flex min-w-0 flex-col gap-4 md:gap-6">
             <Holdings m={m} signedIn={signedIn} failed={failed} baskets={baskets} calculating={calculating} />
-            <div className="grid grid-cols-1 items-stretch gap-4 md:gap-6 lg:grid-cols-2">
-              <Performance total={m?.total} range={range} setRange={setRange} />
-              <Allocation m={m} />
-            </div>
           </div>
 
-          {/* 4 — the things you manage, each led by its action, then what happened. */}
+          {/* 4 — the things you manage, each led by its action. */}
           <div className="flex flex-col gap-4 md:gap-6">
             <CardPanel m={m} card={dash.data?.card} loading={dash.isLoading} />
             {acting.kind === "all" ? (
@@ -180,9 +158,16 @@ export const Portfolio = () => {
             ) : (
               <Borrowing m={m} loading={signedIn && borrow.isLoading} />
             )}
-            <Upcoming items={dash.data?.upcoming ?? []} loading={dash.isLoading} />
-            <Recent events={events} loading={eventsLoading || (signedIn && portfolio.isLoading && !failed)} />
           </div>
+        </div>
+
+        {/* 5 — how it has moved, where it sits, and in which wallet, side by side. */}
+        <div
+          className={`grid grid-cols-1 items-stretch gap-4 md:gap-6 ${linked.length > 0 ? "lg:grid-cols-3" : "lg:grid-cols-2"}`}
+        >
+          <Performance total={m?.total} range={range} setRange={setRange} />
+          <Allocation m={m} />
+          <WalletSplit />
         </div>
       </div>
     </AppShell>
