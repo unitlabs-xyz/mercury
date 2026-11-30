@@ -324,6 +324,25 @@ every(
 );
 
 /**
+ * What a custom basket may hold.
+ *
+ * Daily, because Ondo lists a stock far less often than that, and because the
+ * endpoint behind it is Glider's own front end's — undocumented and
+ * unversioned, so the less it is leaned on the better. Nothing user-facing
+ * waits on this: the picker reads the table it fills.
+ */
+every(
+  "basket-assets",
+  24 * 60 * 60 * 1000,
+  async () => {
+    const s = await read.baskets.syncAssets();
+    if (s.held) return `held: ${s.offered} offered against a larger set, keeping what we had`;
+    return `${s.written} assets`;
+  },
+  jobClock(180_000),
+);
+
+/**
  * Once a day. A notification is news, and news past ninety days is history,
  * which Activity already keeps. Quiet when there was nothing to drop.
  */

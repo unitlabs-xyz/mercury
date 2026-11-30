@@ -14,7 +14,7 @@ import { walkStream } from "./walk.js";
 import { reconcileBasketExits } from "../baskets/glider/reconcile.js";
 import { reconcileFundingDeposits } from "../funding/enrich.js";
 import { notifyFor } from "../notify/inbox.js";
-import type { ManagedBasketOperation } from "@mercury/types";
+import type { BasketOperation } from "@mercury/types";
 
 const log = logger("wallet-events");
 
@@ -28,7 +28,7 @@ export interface WalletEventsDeps {
    */
   readonly relayer?: string | undefined;
   readonly exitOperations?: {
-    operation(portfolioId: string, operationId: string): Promise<ManagedBasketOperation>;
+    operation(portfolioId: string, operationId: string): Promise<BasketOperation>;
   };
   /**
    * Name the deposits that landed, on the rows this pass just wrote.
