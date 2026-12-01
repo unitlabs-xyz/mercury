@@ -473,22 +473,105 @@ describe("solanaSubscriptions", () => {
   });
 });
 
+describe("solanaSubscriptions, at an endpoint's connection limit", () => {
+  const ONE = { url: "wss://one.example", perConnection: 2, maxConnections: 1 };
+
+  it("opens no connection past what the endpoint takes", () => {
+    const net = sockets();
+    // perConnection 2, the heartbeat takes one: one watcher per connection, and one connection.
+    const subs = solanaSubscriptions({ endpoints: [ONE], open: net.opener });
+
+    subs.logsMentioning(A, () => undefined);
+    subs.logsMentioning(B, () => undefined);
+
+    expect(net.count()).toBe(1);
+  });
+
+  it("holds a watch with no room, says so, and is not live while it waits", () => {
+    const net = sockets();
+    const full: number[] = [];
+    const subs = solanaSubscriptions({ endpoints: [ONE], open: net.opener, onFull: (n) => full.push(n) });
+
+    subs.logsMentioning(A, () => undefined);
+    subs.logsMentioning(B, () => undefined);
+    net.connect(0);
+    net.acknowledge(0);
+
+    expect(full).toEqual([1]);
+    expect(subs.live).toBe(false);
+  });
+
+  it("places the oldest waiting watch when room frees, and is live once it is answered", () => {
+    const net = sockets();
+    const subs = solanaSubscriptions({ endpoints: [ONE], open: net.opener });
+    const heard: string[] = [];
+
+    const first = subs.logsMentioning(A, () => undefined);
+    subs.logsMentioning(B, (n) => heard.push(n.signature));
+    net.connect(0);
+    net.acknowledge(0);
+
+    first.close();
+
+    const asked = net.sent(0).filter((r) => r.method === "logsSubscribe");
+    expect(asked.at(-1)).toMatchObject({ params: [{ mentions: [B] }, { commitment: "confirmed" }] });
+    const ids = net.acknowledge(0);
+    expect(subs.live).toBe(true);
+    net.deliver(0, logsNotice(ids.at(-1)!, "for-b"));
+    expect(heard).toEqual(["for-b"]);
+  });
+
+  it("forgets a waiting watch that closes before it was ever placed", () => {
+    const net = sockets();
+    const subs = solanaSubscriptions({ endpoints: [ONE], open: net.opener });
+
+    subs.logsMentioning(A, () => undefined);
+    const waiting = subs.logsMentioning(B, () => undefined);
+    waiting.close();
+    net.connect(0);
+    net.acknowledge(0);
+
+    expect(subs.live).toBe(true);
+    expect(net.count()).toBe(1);
+  });
+});
+
 describe("subscriptionEndpoints", () => {
   it("turns the lane's HTTP URLs into socket URLs", () => {
     expect(subscriptionEndpoints(["https://api.mainnet-beta.solana.com"])).toEqual([
-      { url: "wss://api.mainnet-beta.solana.com", perConnection: 50 },
+      { url: "wss://api.mainnet-beta.solana.com", perConnection: 50, maxConnections: 5 },
     ]);
     expect(subscriptionEndpoints(["http://localhost:8899"])[0]!.url).toBe("ws://localhost:8899");
   });
 
-  it("gives each endpoint the number of subscriptions it was measured to carry", () => {
+  it("gives each endpoint the subscriptions and connections it was measured to carry", () => {
     const [vibe] = subscriptionEndpoints(["https://public.rpc.solanavibestation.com"]);
-    expect(vibe!.perConnection).toBe(390);
+    expect(vibe).toMatchObject({ perConnection: 390, maxConnections: 1 });
+    const [helius] = subscriptionEndpoints(["https://mainnet.helius-rpc.com/?api-key=k"]);
+    expect(helius).toEqual({
+      url: "wss://mainnet.helius-rpc.com/?api-key=k",
+      perConnection: 1_000,
+      maxConnections: 5,
+    });
   });
 
   it("is cautious about an endpoint nobody has measured", () => {
     const [unknown] = subscriptionEndpoints(["https://rpc.unmeasured.example"]);
-    expect(unknown!.perConnection).toBe(50);
+    expect(unknown).toMatchObject({ perConnection: 50, maxConnections: 1 });
+  });
+
+  it("leaves out a host that serves no subscriptions", () => {
+    expect(
+      subscriptionEndpoints(["https://solana-mainnet.g.alchemy.com/v2/k", "https://ok.example"]).map(
+        (e) => e.url,
+      ),
+    ).toEqual(["wss://ok.example"]);
+  });
+
+  it("subscribes to an endpoint given twice once", () => {
+    expect(subscriptionEndpoints(["https://ok.example", "https://ok.example/"]).map((e) => e.url)).toEqual([
+      "wss://ok.example",
+    ]);
   });
 
   it("keeps the order it was given, so a caller's preference survives", () => {
@@ -501,7 +584,7 @@ describe("subscriptionEndpoints", () => {
 
   it("passes over a URL that is not one", () => {
     expect(subscriptionEndpoints(["", "not a url", "https://ok.example"])).toEqual([
-      { url: "wss://ok.example", perConnection: 50 },
+      { url: "wss://ok.example", perConnection: 50, maxConnections: 1 },
     ]);
   });
 });

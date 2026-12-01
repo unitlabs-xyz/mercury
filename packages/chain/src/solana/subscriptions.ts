@@ -28,11 +28,23 @@ export interface SubscriptionEndpoint {
    * 55 and then closed with 1013.
    */
   readonly perConnection: number;
+  /**
+   * Connections it will take from one IP. Past it the handshake is refused,
+   * and a refused connection would be retried for ever, so no more are opened.
+   * Absent, no limit.
+   */
+  readonly maxConnections?: number;
 }
 
 export interface SubscriptionsConfig {
   /** Where to subscribe. Empty is allowed and means nothing is watched. */
   readonly endpoints: readonly SubscriptionEndpoint[];
+  /**
+   * Told each time a watch finds no endpoint with room, with how many are
+   * now waiting. They are placed as room frees, and while any wait the
+   * subscriptions are not live, so the jobs read for themselves.
+   */
+  readonly onFull?: (waiting: number) => void;
   readonly open?: OpenSocket;
   /**
    * No message of any kind for this long means the socket is gone.
@@ -86,8 +98,8 @@ const asRecord = (value: unknown): Record<string, unknown> | null =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
 
 /**
- * Subscriptions over the public lane, on as many connections as the endpoints
- * will carry.
+ * Subscriptions over the endpoints given, on as many connections as each will
+ * carry and no more than it will take.
  *
  * Three things go wrong with a socket and all three are handled here, because
  * every caller would otherwise handle them again: it never opens, it opens and
@@ -113,6 +125,10 @@ export const solanaSubscriptions = (config: SubscriptionsConfig): ChainSubscript
   const endpoints = [...config.endpoints];
 
   const connections: Connection[] = [];
+  /** Which connection carries each watch, by our own id. */
+  const carriedBy = new Map<number, Connection>();
+  /** Watches no endpoint had room for, oldest first: placed as room frees. */
+  const waiting = new Map<number, Watch>();
   let nextWatchId = 1;
   let nextRequestId = 1;
   let stopped = false;
@@ -227,16 +243,18 @@ export const solanaSubscriptions = (config: SubscriptionsConfig): ChainSubscript
 
   /**
    * Where the next watch goes: a connection with room, or a new connection on
-   * the endpoint carrying the fewest, the largest `perConnection` first.
+   * the endpoint carrying the fewest, the largest `perConnection` first. Only
+   * an endpoint below its `maxConnections`: null when every one is full.
    */
   const place = (): Connection | null => {
     for (const connection of connections) {
       if (connection.watches.size + 1 < connection.limit) return connection;
     }
-    if (endpoints.length === 0) return null;
     const counts = new Map(endpoints.map((e) => [e.url, 0]));
     for (const connection of connections) counts.set(connection.url, (counts.get(connection.url) ?? 0) + 1);
-    const chosen = [...endpoints].sort((a, b) => {
+    const room = endpoints.filter((e) => (counts.get(e.url) ?? 0) < (e.maxConnections ?? Infinity));
+    if (room.length === 0) return null;
+    const chosen = room.sort((a, b) => {
       const byCount = (counts.get(a.url) ?? 0) - (counts.get(b.url) ?? 0);
       return byCount === 0 ? b.perConnection - a.perConnection : byCount;
     })[0]!;
@@ -255,24 +273,49 @@ export const solanaSubscriptions = (config: SubscriptionsConfig): ChainSubscript
     return connection;
   };
 
+  /** Puts a watch on a connection, and asks for it now if the socket is open; the open asks otherwise. */
+  const carry = (connection: Connection, watchId: number, watch: Watch): void => {
+    connection.watches.set(watchId, watch);
+    carriedBy.set(watchId, connection);
+    if (connection.open) ask(connection, watchId, watch);
+  };
+
+  /** Waiting watches onto whatever room there is now, oldest first. */
+  const drain = (): void => {
+    for (const [watchId, watch] of waiting) {
+      const connection = place();
+      if (connection === null) return;
+      waiting.delete(watchId);
+      carry(connection, watchId, watch);
+    }
+  };
+
   const register = (
     method: Watch["method"],
     params: readonly unknown[],
     told: Watch["told"],
   ): Subscription => {
-    const connection = place();
-    if (connection === null) return { close: () => undefined };
     const watchId = nextWatchId++;
     const watch: Watch = { method, params, told, serverId: null };
-    connection.watches.set(watchId, watch);
-    if (connection.open) ask(connection, watchId, watch);
+    const connection = place();
+    if (connection === null) {
+      waiting.set(watchId, watch);
+      config.onFull?.(waiting.size);
+    } else {
+      carry(connection, watchId, watch);
+    }
     return {
       close: () => {
-        if (!connection.watches.delete(watchId)) return;
-        if (watch.serverId !== null && connection.open) {
+        if (waiting.delete(watchId)) return;
+        const at = carriedBy.get(watchId);
+        if (at === undefined || !at.watches.delete(watchId)) return;
+        carriedBy.delete(watchId);
+        if (watch.serverId !== null && at.open) {
           const stop = method === "logsSubscribe" ? "logsUnsubscribe" : "accountUnsubscribe";
-          send(connection, stop, [watch.serverId]);
+          send(at, stop, [watch.serverId]);
         }
+        // Room on this connection now: the oldest waiting watch takes it.
+        drain();
       },
     };
   };
@@ -300,7 +343,8 @@ export const solanaSubscriptions = (config: SubscriptionsConfig): ChainSubscript
     },
 
     get live() {
-      if (stopped || connections.length === 0) return false;
+      // A watch still waiting for room is an address nobody is told about.
+      if (stopped || connections.length === 0 || waiting.size > 0) return false;
       return connections.every(
         (connection) =>
           connection.open && [...connection.watches.values()].every((watch) => watch.serverId !== null),
@@ -322,15 +366,41 @@ export const solanaSubscriptions = (config: SubscriptionsConfig): ChainSubscript
 /**
  * Subscriptions one connection to each endpoint carries, by host.
  *
- * Measured on 14 November 2026, not read from anybody's documentation: Solana
- * Vibe Station accepted 398 of 400 `accountSubscribe` calls on a single
- * connection, and Solana's own endpoint accepted 55 and then closed the socket
- * with code 1013. Both serve `logsSubscribe` with a `mentions` filter.
+ * Measured, not read from anybody's documentation: Solana Vibe Station accepted
+ * 398 of 400 `accountSubscribe` calls on a single connection, and Solana's own
+ * endpoint accepted 55 and then closed the socket with code 1013 (14 November
+ * 2026). A Helius Free key took 1,000 on one connection and refused the next
+ * with an error, leaving the socket and its watches up (19 November 2026). All
+ * three serve `logsSubscribe` with a `mentions` filter.
  */
 const PER_CONNECTION: ReadonlyMap<string, number> = new Map([
+  ["mainnet.helius-rpc.com", 1_000],
   ["public.rpc.solanavibestation.com", 390],
   ["api.mainnet-beta.solana.com", 50],
 ]);
+
+/**
+ * Connections one IP may hold to each endpoint, by host. Past it the handshake
+ * is refused with a 429, while every connection already open carries on.
+ * Measured 19 November 2026: Solana's endpoint took 5 and Solana Vibe Station
+ * 1. A Helius Free key took 7 to 10 across three runs; it documents 5, which is
+ * what is relied on here.
+ */
+const MAX_CONNECTIONS: ReadonlyMap<string, number> = new Map([
+  ["mainnet.helius-rpc.com", 5],
+  ["public.rpc.solanavibestation.com", 1],
+  ["api.mainnet-beta.solana.com", 5],
+]);
+
+/** Connections to an endpoint nobody has measured: one, until someone does. */
+const UNMEASURED_MAX_CONNECTIONS = 1;
+
+/**
+ * Hosts that answer no subscription at all, by suffix: Alchemy answers
+ * `accountSubscribe` with "Method not found" (14 November 2026). Asked anyway,
+ * every watch on them would wait for an answer that never comes.
+ */
+const NO_SUBSCRIPTIONS = ["alchemy.com"];
 
 /**
  * What an endpoint nobody has measured is assumed to carry.
@@ -341,16 +411,17 @@ const PER_CONNECTION: ReadonlyMap<string, number> = new Map([
 const UNMEASURED_PER_CONNECTION = 50;
 
 /**
- * The lane's endpoints as places to subscribe, in the order given.
+ * RPC endpoints as places to subscribe, in the order given, each once.
  *
- * The lane is configured as HTTP URLs — the same `SOLANA_PUBLIC_RPC_URLS` the
- * jobs read through — because an endpoint's socket lives at the same host, and
- * a second variable holding the same hosts is a second variable to get wrong.
- * Anything that is not a URL is passed over rather than thrown on: one bad
+ * Given as HTTP URLs, the same ones read through, because an endpoint's socket
+ * lives at the same host, and a second variable holding the same hosts is a
+ * second variable to get wrong. A host that serves no subscriptions is left
+ * out. Anything that is not a URL is passed over rather than thrown on: one bad
  * entry must not leave the jobs with no subscriptions at all.
  */
-export const subscriptionEndpoints = (urls: readonly string[]): readonly SubscriptionEndpoint[] =>
-  urls.flatMap((raw) => {
+export const subscriptionEndpoints = (urls: readonly string[]): readonly SubscriptionEndpoint[] => {
+  const seen = new Set<string>();
+  return urls.flatMap((raw) => {
     let parsed: URL;
     try {
       parsed = new URL(raw);
@@ -358,11 +429,18 @@ export const subscriptionEndpoints = (urls: readonly string[]): readonly Subscri
       return [];
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return [];
+    const host = parsed.hostname;
+    if (NO_SUBSCRIPTIONS.some((suffix) => host === suffix || host.endsWith(`.${suffix}`))) return [];
     parsed.protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+    const url = parsed.toString().replace(/\/$/, "");
+    if (seen.has(url)) return [];
+    seen.add(url);
     return [
       {
-        url: parsed.toString().replace(/\/$/, ""),
-        perConnection: PER_CONNECTION.get(parsed.hostname) ?? UNMEASURED_PER_CONNECTION,
+        url,
+        perConnection: PER_CONNECTION.get(host) ?? UNMEASURED_PER_CONNECTION,
+        maxConnections: MAX_CONNECTIONS.get(host) ?? UNMEASURED_MAX_CONNECTIONS,
       },
     ];
   });
+};
