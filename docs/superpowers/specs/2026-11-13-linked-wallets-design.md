@@ -443,21 +443,19 @@ jobs into the API, and the backend design spec states "The API as one process, j
 long-lived process means a second image, a second Coolify resource and a second set of memory and
 CPU limits, and nothing here needs it yet.
 
-- **The same paid RPC as the API** (`SOLANA_RPC_URL`). It must serve full history
-  (`getSignaturesForAddress` back to an account's creation); check the plan does before step 6.
-  It shares one allowance with everything else, so the reader **stays out of the app's way**:
-  - a fixed budget of its own, `HISTORY_RPC_RPS` (default 2 requests a second), well under the
-    plan's limit
-  - on any 429 it stops for a minute, then resumes at half the rate, so the app's reads and
-    trades always win
+- **The public endpoints** (`SOLANA_PUBLIC_RPC_URLS`), only those that serve full history
+  (`getSignaturesForAddress` back to an account's creation): Solana's own by default. It is the
+  heaviest reader there is and nobody waits on it, so it never touches the priority endpoint
+  (`SOLANA_RPC_URL`). It shares the public endpoints with the other jobs, so it **stays out of
+  their way**:
+  - a fixed budget of its own, `HISTORY_RPC_RPS` (default 2 requests a second)
+  - on any 429 it stops for a minute, then resumes at half the rate
   - it reads nothing while the jobs' own lane is being refused ("the node refused this pass").
     Running inside the API is what makes this one possible: that state is held in memory, in one
     process (`jobs/presence.ts`: "Memory, and one process"), so a reader in a second process
     could not see it at all without first moving the signal into Postgres.
 
-  On 23 October the paid allowance ran out and every route that reads the chain answered 429
-  until it had room again. The API stayed up; the reads behind it did not. The budget is a hard
-  ceiling, not a target.
+  The budget is a hard ceiling, not a target.
 
 - **Its own queue,** a `history_job` table: one row per wallet to read, with its status, cursor
   and attempts. Linking a wallet inserts one. The reader takes jobs with
@@ -1007,8 +1005,9 @@ to roughly **2.5 million requests a month**, about 1.55M of it `wallet-events`. 
 for a bigger plan.
 
 **Most of that is fixed on `main` (#112), and linked wallets ride on it.** The per-wallet jobs
-subscribe instead of polling, on the public lane (`SOLANA_PUBLIC_RPC_URLS`), because the paid
-Alchemy endpoint answers `Method 'accountSubscribe' not found`:
+subscribe instead of polling: on the priority endpoint where its plan serves subscriptions
+(Helius does; Alchemy answers `Method 'accountSubscribe' not found`), then on the public lane
+(`SOLANA_PUBLIC_RPC_URLS`) past what it holds, never more connections to an endpoint than it takes:
 
 - `position-sync` watches each token account with `accountSubscribe`. The accounts are found with
   `getTokenAccountsByOwner` every 10 minutes, the only read left in the steady state.
@@ -1037,8 +1036,8 @@ public endpoint with no SLA. Watch that before linking opens widely.
 
 Steps 1–7 can be built and tested against a handful of internal wallets meanwhile.
 
-Reading history shares the paid RPC with the app, inside the reader's own budget, and it is mostly
-paid once per wallet. A typical linked wallet: ~10 token accounts × ~30 transactions, plus the loan account,
+Reading history shares the public endpoints with the other jobs, inside the reader's own budget,
+and it is mostly paid once per wallet. A typical linked wallet: ~10 token accounts × ~30 transactions, plus the loan account,
 is a few hundred calls when linked and a handful per pass after that. The reader paces itself to
 what its plan allows, so a wallet with a long past takes longer rather than taking from anyone
 else.

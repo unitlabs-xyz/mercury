@@ -65,7 +65,8 @@ describe("backgroundDeps", () => {
     );
   });
 
-  it("falls back to the paid endpoint for what every public one refuses", async () => {
+  /* The priority endpoint's allowance is for what people wait on. A read the public lane refuses waits for its job's next pass. */
+  it("never sends a job's read to the priority endpoint, even when every public one refuses", async () => {
     const asked: string[] = [];
     vi.stubGlobal("fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
       asked.push(String(input));
@@ -76,9 +77,9 @@ describe("backgroundDeps", () => {
     });
     const config = readConfig({ ...base, SOLANA_PUBLIC_RPC_URLS: "https://one.example" });
     const jobs = backgroundDeps(buildDeps(config), config);
-    await jobs.deps.chain.tokenBalances("WaLLeT");
-    expect(asked).toContain("https://paid.example");
-    expect(jobs.lane?.strainedAt).toBe(0);
+    await expect(jobs.deps.chain.tokenBalances("WaLLeT")).rejects.toThrow();
+    expect(asked).not.toContain("https://paid.example");
+    expect(jobs.lane?.strainedAt).toBeGreaterThan(0);
   });
 
   it("rebuilds only what reads the chain, and shares the rest", () => {
@@ -94,20 +95,57 @@ describe("backgroundDeps", () => {
     expect(jobs.registry).toBe(deps.registry);
   });
 
-  it("leaves the jobs on the paid endpoint when the list is set empty", () => {
+  it("leaves the jobs on the priority endpoint when the list is set empty", () => {
     const config = readConfig({ ...base, SOLANA_PUBLIC_RPC_URLS: "" });
     const deps = buildDeps(config);
-    expect(backgroundDeps(deps, config)).toEqual({ deps, lane: null, subscriptions: null });
+    const jobs = backgroundDeps(deps, config);
+    expect(jobs.deps).toBe(deps);
+    expect(jobs.lane).toBeNull();
   });
 
-  /* The paid endpoint answers accountSubscribe with "Method not found", so a
-     job on it has nothing to subscribe to and polls as it always did. */
-  it("gives the jobs sockets on the public lane and none on the paid one", () => {
-    const onPublic = readConfig({ ...base, SOLANA_PUBLIC_RPC_URLS: "https://a.example,https://b.example" });
-    expect(backgroundDeps(buildDeps(onPublic), onPublic).subscriptions).not.toBeNull();
+  describe("subscriptions", () => {
+    const HELIUS = "https://mainnet.helius-rpc.com/?api-key=k";
+    const ALCHEMY = "https://solana-mainnet.g.alchemy.com/v2/k";
 
-    const onPaid = readConfig({ ...base, SOLANA_PUBLIC_RPC_URLS: "" });
-    expect(backgroundDeps(buildDeps(onPaid), onPaid).subscriptions).toBeNull();
+    /** Where the first watch opens its socket. */
+    const firstSocket = (env: Record<string, string>): string | undefined => {
+      const opened: string[] = [];
+      vi.stubGlobal(
+        "WebSocket",
+        class {
+          constructor(url: string) {
+            opened.push(url);
+          }
+          addEventListener() {}
+          send() {}
+          close() {}
+        },
+      );
+      const config = readConfig({ ...base, ...env });
+      const subscriptions = backgroundDeps(buildDeps(config), config).subscriptions;
+      subscriptions?.logsMentioning("WaLLeT", () => undefined);
+      subscriptions?.close();
+      return opened[0];
+    };
+
+    /* Helius Free holds a thousand on a connection, the public lane hundreds. */
+    it("subscribes on the priority endpoint first, where its plan serves them", () => {
+      expect(firstSocket({ SOLANA_RPC_URL: HELIUS, SOLANA_PUBLIC_RPC_URLS: "https://a.example" })).toBe(
+        "wss://mainnet.helius-rpc.com/?api-key=k",
+      );
+    });
+
+    /* Alchemy answers accountSubscribe with "Method not found". */
+    it("leaves Alchemy out and subscribes on the public lane", () => {
+      expect(firstSocket({ SOLANA_RPC_URL: ALCHEMY, SOLANA_PUBLIC_RPC_URLS: "https://a.example" })).toBe(
+        "wss://a.example",
+      );
+    });
+
+    it("has nowhere to subscribe on Alchemy with the public list set empty, and the jobs poll", () => {
+      const config = readConfig({ ...base, SOLANA_RPC_URL: ALCHEMY, SOLANA_PUBLIC_RPC_URLS: "" });
+      expect(backgroundDeps(buildDeps(config), config).subscriptions).toBeNull();
+    });
   });
 
   it("has subscribed to nothing until something asks to be told", () => {

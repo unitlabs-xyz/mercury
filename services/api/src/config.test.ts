@@ -20,11 +20,13 @@ describe("readConfig", () => {
     expect(() => readConfig(without)).toThrow("SOLANA_RPC_URL");
   });
 
-  it("leaves the optional scan endpoint off rather than undefined", () => {
-    expect("solanaScanRpcUrl" in readConfig(base)).toBe(false);
-    expect(readConfig({ ...base, SOLANA_SCAN_RPC_URL: "https://scan.example" }).solanaScanRpcUrl).toBe(
-      "https://scan.example",
-    );
+  it("has two Solana endpoints to set: the priority one and the public list", () => {
+    const config = readConfig({ ...base, SOLANA_SCAN_RPC_URL: "https://scan.example" });
+    expect(
+      Object.keys(config)
+        .filter((k) => /^solana/i.test(k))
+        .sort(),
+    ).toEqual(["solanaPublicRpcUrls", "solanaRpcUrl"]);
   });
 
   /*

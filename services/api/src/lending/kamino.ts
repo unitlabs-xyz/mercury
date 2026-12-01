@@ -88,8 +88,8 @@ const dec = (v: { toString(): string }): Decimal => D(v.toString());
 
 export interface KaminoLendingConfig {
   readonly rpcUrl: string;
-  /** For program scans, which a starter RPC plan may refuse. Defaults to Solana's public RPC. */
-  readonly scanRpcUrl?: string;
+  /** The public endpoints, for program scans, which a keyed plan refuses or charges heavily for. Absent, Solana's own. */
+  readonly scans?: Rotation;
   /** The background jobs' public endpoints, taken in turn instead of `rpcUrl`. See `backgroundDeps`. */
   readonly rotation?: Rotation;
   /** How long a loaded market is reused. Refreshing reads every reserve and its oracle. */
@@ -148,7 +148,7 @@ export class KaminoLending implements LendingSource {
   private readonly rent: Pick<ChainReader, "rentExemption">;
 
   constructor(config: KaminoLendingConfig) {
-    this.rpc = createLendingRpc(config.rpcUrl, config.scanRpcUrl, config.rotation);
+    this.rpc = createLendingRpc(config.rpcUrl, config.scans, config.rotation);
     this.ttlMs = config.ttlMs ?? 30_000;
     this.rent = config.rent ?? {};
     this.positionOf = batchedLoader((wallets) => this.positions(wallets), null);

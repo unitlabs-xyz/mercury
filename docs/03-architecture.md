@@ -121,10 +121,16 @@ watches. The price cache it also called for is the `prices` job above.
 
 ### Two RPC lanes
 
-The routes read Solana through the paid endpoint, `SOLANA_RPC_URL`. The jobs read free public
-endpoints in turn (`SOLANA_PUBLIC_RPC_URLS`; Solana's own and Solana Vibe Station by default),
-paced at three requests a second, and fall back to the paid one, at two a second, only for what
-every public endpoint refuses. A job whose own calls were refused waits longer before its next pass.
+Two settings, split by what can wait. The priority endpoint, `SOLANA_RPC_URL` (a keyed plan:
+Helius or Alchemy), carries only what cannot wait or fail: every read on a screen, every
+transaction built and sent, the relayer, the loan warnings, and live subscriptions where the plan
+serves them (Helius does; Alchemy does not). Everything else reads free public endpoints in turn
+(`SOLANA_PUBLIC_RPC_URLS`; Solana's own and Solana Vibe Station by default), paced at three
+requests a second: the background jobs, the history reader, Kamino's program scans, and live
+subscriptions past what the priority endpoint holds. Nothing on the public lane falls back onto the
+priority one: a job whose own calls were refused waits longer before its next pass. Subscriptions
+never open more connections to an endpoint than it takes; a watch with no room waits for one, and
+until it is placed the jobs read every wallet themselves.
 Each call is its own request: JSON-RPC batches saved round trips but no quota, and the public
 endpoints refuse them. What saves calls is not asking twice: identical calls in flight share one
 answer, the routes keep a wallet's balances for two seconds, and Kamino's market and slot are

@@ -2,12 +2,11 @@ import type { ChainHistory, SignaturePage } from "@mercury/chain";
 import type { LendingSource } from "../lending/ports.js";
 
 /**
- * The history reader's share of the paid RPC, and how it gives way.
+ * The history reader's share of the endpoints it reads, and how it gives way.
  *
- * The reader shares one allowance with everything the app does, and on 23
- * October that allowance ran out and every route that reads the chain
- * answered 429 until it had room again. So the reader's rate is a hard
- * ceiling, well under the plan's limit, and it is the first to step back:
+ * The reader shares them with the other background jobs, and it is the one
+ * that can wait. So its rate is a hard ceiling, and it is the first to step
+ * back:
  *
  * - calls are spaced evenly at `rps` a second (2 by default, `HISTORY_RPC_RPS`);
  * - a refusal (429) stops it for a minute, then it resumes at half the rate,

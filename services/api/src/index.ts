@@ -44,7 +44,7 @@ import { watchAddresses, type Watch } from "./jobs/watch.js";
 import { tokenAccountAddresses } from "./portfolio/accounts.js";
 import { streamAddresses } from "./wallet-events/streams.js";
 import { logger } from "./log/index.js";
-import { SolanaRpc, USDC_MINT } from "@mercury/chain";
+import { rotatingFetch, SolanaRpc, USDC_MINT } from "@mercury/chain";
 import { budget, budgeted, budgetedLending } from "./history/budget.js";
 import { costPass, historyPass, listedMints } from "./history/runner.js";
 import { YahooHistory } from "@mercury/market";
@@ -239,17 +239,21 @@ if (fund !== undefined) {
 const read = buildReadDeps(auth.db, deps, config, relay, fund);
 
 /*
- * The jobs' own chain readers, over the public endpoints in turn, so the paid
- * plan is left for what a person waits on. See `backgroundDeps`.
+ * The jobs' own chain readers, over the public endpoints in turn, so the
+ * priority endpoint is left for what a person waits on. See `backgroundDeps`.
  */
 const jobs = backgroundDeps(deps, config);
 const jobRead = buildReadDeps(auth.db, jobs.deps, config, relay, fund);
 boot.info(
-  { lane: jobs.lane === null ? "paid" : "public", endpoints: jobs.lane?.urls.length ?? 1 },
+  { lane: jobs.lane === null ? "priority" : "public", endpoints: jobs.lane?.urls.length ?? 1 },
   jobs.lane === null
-    ? "background jobs read the paid RPC (SOLANA_PUBLIC_RPC_URLS set empty)"
+    ? "background jobs read the priority RPC (SOLANA_PUBLIC_RPC_URLS set empty)"
     : "background jobs read public RPCs in turn",
 );
+// Read no more: program scans go to the public endpoints with everything else that is not urgent.
+if (process.env["SOLANA_SCAN_RPC_URL"]) {
+  boot.warn("SOLANA_SCAN_RPC_URL is no longer read; program scans go to SOLANA_PUBLIC_RPC_URLS");
+}
 
 /**
  * When a job first runs. Offsets, so a deploy does not have every job read
@@ -420,8 +424,8 @@ every(
  * and a deposit changes what the feed should say, and a job reading a wallet
  * that turns out to have nothing new costs one pass of SQL.
  *
- * Nothing is watched when the jobs are on the paid endpoint, which does not
- * serve subscriptions at all; then both jobs poll exactly as they did before.
+ * Nothing is watched when no endpoint serves subscriptions (the priority one
+ * on Alchemy with the public list set empty); then both jobs poll.
  */
 
 /**
@@ -691,7 +695,13 @@ every(
     const s = await watchAllLoans(
       auth.db,
       {
-        ...jobRead.borrow,
+        /*
+         * On the priority endpoint, not the jobs' lane: a missed liquidation
+         * warning is the one failure the product cannot have, and a public
+         * endpoint refusing must not be able to skip a pass. One batched read
+         * per hundred loans, so it costs the allowance almost nothing.
+         */
+        ...read.borrow,
         notifier,
         // Kamino's record of each loan: a liquidation is sent by a bot, so only this sees it.
         loanHistory: { loans: kaminoLoans(), market: XSTOCKS_MARKET },
@@ -715,15 +725,22 @@ every(
  *
  * Inside the API rather than a process of its own, which is what lets it see
  * that the jobs' lane is being refused and give way: that signal is memory in
- * this process. On the paid RPC, through its own client with retries off and a
- * budget of `HISTORY_RPC_RPS` calls a second, so a refusal stops it rather than
- * being retried at the node, and the app's reads and trades always come first.
+ * this process. On the public endpoints that keep full history, through its
+ * own client with retries off and a budget of `HISTORY_RPC_RPS` calls a
+ * second, so a refusal stops it rather than being retried at the node. It is
+ * the heaviest reader there is and nobody waits on it, so it never touches the
+ * priority endpoint, unless the public list is set empty.
  *
  * Five seconds between passes, each one job; a first read can run for minutes,
  * and the next pass waits for it. Starts after the other jobs' first passes.
  */
 const historyBudget = budget({ rps: config.historyRps });
-const historyChain = budgeted(new SolanaRpc({ rpcUrl: config.solanaRpcUrl, attempts: 1 }), historyBudget);
+const historyChain = budgeted(
+  jobs.lane === null
+    ? new SolanaRpc({ rpcUrl: config.solanaRpcUrl, attempts: 1 })
+    : new SolanaRpc({ rpcUrl: jobs.lane.urls[0]!, fetch: rotatingFetch(jobs.lane), attempts: 1 }),
+  historyBudget,
+);
 // Its loan reads are on the jobs' lane, and paced by the same budget: one ceiling on everything it reads.
 const historyLending = budgetedLending(jobs.deps.lending, historyBudget);
 every(

@@ -53,7 +53,8 @@ const RELAYER_KEEPS = 5_000_000n;
 
 export interface KaminoEarnConfig {
   readonly rpcUrl: string;
-  readonly scanRpcUrl?: string;
+  /** The public endpoints, for program scans. Absent, Solana's own. */
+  readonly scans?: Rotation;
   /** The background jobs' public endpoints, taken in turn instead of `rpcUrl`. */
   readonly rotation?: Rotation;
   /** Which Kamino Earn vault. It has to hold USDC; nothing else is cash here. */
@@ -82,7 +83,7 @@ export class KaminoEarn implements EarnSource {
   private cached: { at: number; vault: Promise<KaminoVault> } | null = null;
 
   constructor(private readonly config: KaminoEarnConfig) {
-    this.rpc = createLendingRpc(config.rpcUrl, config.scanRpcUrl, config.rotation);
+    this.rpc = createLendingRpc(config.rpcUrl, config.scans, config.rotation);
     this.ttlMs = config.ttlMs ?? 60_000;
     this.rent = config.rent ?? {};
     this.address = address(config.vault);

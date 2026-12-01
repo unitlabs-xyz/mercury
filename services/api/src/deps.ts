@@ -152,16 +152,21 @@ export interface Config {
    * so this is only needed to pin a specific key instead of fetching it.
    */
   readonly privyVerificationKey?: string;
-  readonly solanaRpcUrl: string;
-  /** Optional. Program scans (Kamino's reserve lookup), if the main RPC plan refuses them. */
-  readonly solanaScanRpcUrl?: string;
   /**
-   * Public endpoints the background jobs read through, taken in turn, so they
-   * stop spending the paid plan: `SOLANA_PUBLIC_RPC_URLS`, comma-separated.
-   * Unset, the keyless ones that serve the jobs (`PUBLIC_RPC_URLS`); set
-   * empty, the jobs use `solanaRpcUrl` as before. Everything a person waits on, every read on a screen and every
-   * transaction, keeps `solanaRpcUrl`, and so does a job's request that every
-   * public endpoint refuses.
+   * The priority endpoint, a keyed plan such as Helius or Alchemy:
+   * `SOLANA_RPC_URL`. What cannot wait or fail goes here and nothing else does:
+   * every read on a screen, every transaction built and sent, the relayer, the
+   * loan warnings, and live subscriptions where the plan serves them.
+   */
+  readonly solanaRpcUrl: string;
+  /**
+   * The public endpoints, taken in turn: `SOLANA_PUBLIC_RPC_URLS`,
+   * comma-separated. Everything else goes here: the background jobs, the
+   * history reader, Kamino's program scans, and live subscriptions past what
+   * the priority endpoint holds. Nothing here falls back onto the priority
+   * endpoint; a read every public endpoint refuses waits for its job's next
+   * pass. Unset, the keyless ones that serve the jobs (`PUBLIC_RPC_URLS`); set
+   * empty, the jobs read the priority endpoint.
    */
   readonly solanaPublicRpcUrls: readonly string[];
   /**
@@ -232,9 +237,9 @@ export interface Config {
    */
   readonly linkedWalletLimit: number;
   /**
-   * The history reader's own ceiling on the paid RPC, in calls a second.
-   * `HISTORY_RPC_RPS`, defaulting to 2: well under the plan's limit, since it
-   * shares one allowance with everything the app reads and sends.
+   * The history reader's own ceiling, in calls a second, on the public
+   * endpoints it reads: `HISTORY_RPC_RPS`, defaulting to 2. They are shared
+   * with every background job, and the reader is the one that can wait.
    */
   readonly historyRps: number;
 }
@@ -365,13 +370,17 @@ const linkedWalletLimit = (env: NodeJS.ProcessEnv): number => {
 const PUBLIC_RPC_URLS = ["https://api.mainnet-beta.solana.com", "https://public.rpc.solanavibestation.com"];
 
 /**
- * Methods a public endpoint is known not to serve, so the rotation never asks
- * it for them. Solana Vibe Station keeps only recent history: a signature
- * cursor older than that is "Transaction … not found", and an older
- * transaction is null (22 October 2026). History goes to Solana's own.
+ * Methods a public endpoint is not asked for. Solana Vibe Station keeps only
+ * recent history: a signature cursor older than that is "Transaction … not
+ * found", and an older transaction is null (22 October 2026). Nor has it been
+ * measured on a whole-program scan, and a scan answered short would leave
+ * Kamino's market missing reserves. History and scans go to Solana's own.
  */
 const PUBLIC_RPC_SKIPS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-  ["https://public.rpc.solanavibestation.com", new Set(["getSignaturesForAddress", "getTransaction"])],
+  [
+    "https://public.rpc.solanavibestation.com",
+    new Set(["getSignaturesForAddress", "getTransaction", "getProgramAccounts"]),
+  ],
 ]);
 
 /**
@@ -379,18 +388,19 @@ const PUBLIC_RPC_SKIPS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
  * of one method in ten seconds and refused well under that when measured: one
  * transaction read in five at two a second, more at five (22 October 2026).
  * Three a second turns a job's first pass after boot from a burst into a
- * queue, and what is still refused falls back to the paid endpoint.
+ * queue, and what is still refused waits for the job's next pass.
  */
 const PUBLIC_RPC_PER_SECOND = 3;
 
 /**
- * Requests a second the background jobs may send the paid endpoint, when every
- * public one refuses. The routes read the same endpoint, and it is theirs
- * first: unpaced, a job's eight workers arrived there at once (23 October
- * 2026). Two a second is a sliver of any paid plan, and what it cannot carry
- * waits for the job's next pass.
+ * The public endpoints, for Kamino's program scans: unpaced, since the SDK runs
+ * one about every 30 seconds, and resting any that refuses. A keyed plan
+ * refuses a whole-program scan or charges it many times a plain read.
  */
-const PAID_FALLBACK_PER_SECOND = 2;
+const scanLane = (config: Config): Rotation =>
+  rotation(config.solanaPublicRpcUrls.length === 0 ? PUBLIC_RPC_URLS : config.solanaPublicRpcUrls, {
+    skips: PUBLIC_RPC_SKIPS,
+  });
 
 /**
  * How long the routes reuse a wallet's token balances. The app polls money,
@@ -437,7 +447,6 @@ export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
     notifyFrom: env["NOTIFY_FROM"] ?? "Mercury <alerts@mercury.invalid>",
     feedbackTo: env["FEEDBACK_TO"] ?? "hello@trymercury.xyz",
     solanaRpcUrl: required(env, "SOLANA_RPC_URL"),
-    ...(env["SOLANA_SCAN_RPC_URL"] ? { solanaScanRpcUrl: env["SOLANA_SCAN_RPC_URL"] } : {}),
     solanaPublicRpcUrls: publicRpcUrls(env),
     /*
      * The singular name as well, because it is the one everybody reaches for
@@ -515,6 +524,7 @@ export function buildDeps(config: Config): Deps {
   const jupiter = jupiterAccess(config.jupiterApiKeys) ?? {};
   const registry = new JupiterRegistry(jupiter);
   const chain = new SolanaRpc({ rpcUrl: config.solanaRpcUrl, balancesTtlMs: ROUTE_BALANCES_TTL_MS });
+  const scans = scanLane(config);
   const market = new JupiterMarket({ registry, ...jupiter });
   // Built here rather than inline below, because the reference reads through it.
   const prices = new CachedPriceBoard(market, { windowMs: PRICE_WINDOW_MS });
@@ -556,23 +566,26 @@ export function buildDeps(config: Config): Deps {
     chain,
     history: chain,
     baskets: new SymmetryVenue({ rpcUrl: config.solanaRpcUrl }),
-    lending: lendingOver(config, chain),
-    earn: earnOver(config, chain, kaminoApi()),
+    lending: lendingOver(config, chain, scans),
+    earn: earnOver(config, chain, kaminoApi(), scans),
     ...(basketProvider ? { basketProvider } : {}),
   };
 }
 
-/** Kamino's xStocks market, read through `chain` for rent and over `lane` when given. */
-const lendingOver = (config: Config, chain: ChainReader, lane?: Rotation) =>
+/**
+ * Kamino's xStocks market, read through `chain` for rent and over `lane` when
+ * given, its program scans over `scans`.
+ */
+const lendingOver = (config: Config, chain: ChainReader, scans: Rotation, lane?: Rotation) =>
   new KaminoLending({
     rpcUrl: config.solanaRpcUrl,
-    ...(config.solanaScanRpcUrl ? { scanRpcUrl: config.solanaScanRpcUrl } : {}),
+    scans,
     ...(lane === undefined ? {} : { rotation: lane }),
     rent: chain,
   });
 
 /** Kamino Earn's vaults, the same way. One Kamino API, so its caches are shared across lanes. */
-const earnOver = (config: Config, chain: ChainReader, api: KaminoApi, lane?: Rotation) =>
+const earnOver = (config: Config, chain: ChainReader, api: KaminoApi, scans: Rotation, lane?: Rotation) =>
   earnDirectory({
     api,
     usdcMint: USDC_MINT,
@@ -590,7 +603,7 @@ const earnOver = (config: Config, chain: ChainReader, api: KaminoApi, lane?: Rot
     make: (vault) =>
       new KaminoEarn({
         rpcUrl: config.solanaRpcUrl,
-        ...(config.solanaScanRpcUrl ? { scanRpcUrl: config.solanaScanRpcUrl } : {}),
+        scans,
         ...(lane === undefined ? {} : { rotation: lane }),
         vault,
         usdcMint: USDC_MINT,
@@ -598,18 +611,36 @@ const earnOver = (config: Config, chain: ChainReader, api: KaminoApi, lane?: Rot
       }),
   });
 
+const subscriptionLog = logger("subscriptions");
+let fullSaidAt = Number.NEGATIVE_INFINITY;
+
+/**
+ * A watch found every endpoint full: said at most every ten minutes. Until room
+ * frees, the subscriptions are not live and the per-wallet jobs read every
+ * wallet on their own clock, on the public endpoints.
+ */
+const noteFull = (waiting: number): void => {
+  const at = Date.now();
+  if (at - fullSaidAt < 10 * 60_000) return;
+  fullSaidAt = at;
+  subscriptionLog.warn(
+    { waiting },
+    "every subscription endpoint is full; the jobs read every wallet until room frees",
+  );
+};
+
 /**
  * The background jobs' own chain readers: `deps` with every RPC reader rebuilt
  * over the public endpoints taken in turn (`Config.solanaPublicRpcUrls`), and
- * everything else shared. The jobs read every wallet on a clock; on the paid
- * plan, a deploy had them refused every call for its first minute. `lane` is
- * what a job backs off on; null when the jobs stay on the paid endpoint.
+ * everything else shared. The jobs read every wallet on a clock, so they stay
+ * off the priority endpoint, whose allowance is for what people wait on.
+ * `lane` is what a job backs off on; null when the public list is set empty
+ * and the jobs read the priority endpoint.
  *
- * `subscriptions` is the same lane's sockets, and it is what lets the
- * per-wallet jobs stop polling. It can only be the public lane: the paid
- * endpoint answers `accountSubscribe` with "Method not found" (14 November
- * 2026). Null when the jobs are on the paid endpoint, and a job given no
- * subscriptions polls exactly as it did before.
+ * `subscriptions` is what lets the per-wallet jobs stop polling: the priority
+ * endpoint first where its plan serves them, then the public ones past what it
+ * holds. Alchemy serves none and is left out (`subscriptionEndpoints`). Null
+ * with nowhere to subscribe, and a job given no subscriptions polls.
  */
 export function backgroundDeps(
   deps: Deps,
@@ -619,32 +650,32 @@ export function backgroundDeps(
   readonly lane: Rotation | null;
   readonly subscriptions: ChainSubscriptions | null;
 } {
-  if (config.solanaPublicRpcUrls.length === 0) return { deps, lane: null, subscriptions: null };
-  // What every public endpoint refuses goes to the paid one, so the jobs do not fail it.
+  const endpoints = subscriptionEndpoints([config.solanaRpcUrl, ...config.solanaPublicRpcUrls]);
+  const subscriptions = endpoints.length === 0 ? null : solanaSubscriptions({ endpoints, onFull: noteFull });
+  if (config.solanaPublicRpcUrls.length === 0) return { deps, lane: null, subscriptions };
   const lane = rotation(config.solanaPublicRpcUrls, {
     skips: PUBLIC_RPC_SKIPS,
     perSecond: PUBLIC_RPC_PER_SECOND,
-    fallback: config.solanaRpcUrl,
-    fallbackPerSecond: PAID_FALLBACK_PER_SECOND,
     // The pass whose call it was backs off, not every job running at the time.
     onStrain: noteStrain,
   });
   /*
-   * Two attempts, not four: the rotation has already asked every endpoint and
-   * the paid one before a call fails here, and each retry asks them all again.
-   * A read a job could not make waits for its next pass.
+   * Two attempts, not four: the rotation has already asked every endpoint
+   * before a call fails here, and each retry asks them all again. A read a job
+   * could not make waits for its next pass.
    */
   const chain = new SolanaRpc({ rpcUrl: lane.urls[0]!, fetch: rotatingFetch(lane), attempts: 2 });
+  const scans = scanLane(config);
   return {
     lane,
-    subscriptions: solanaSubscriptions({ endpoints: subscriptionEndpoints(config.solanaPublicRpcUrls) }),
+    subscriptions,
     deps: {
       ...deps,
       chain,
       history: chain,
       multipliers: new MintMultipliers({ chain }),
-      lending: lendingOver(config, chain, lane),
-      earn: earnOver(config, chain, deps.earn.api, lane),
+      lending: lendingOver(config, chain, scans, lane),
+      earn: earnOver(config, chain, deps.earn.api, scans, lane),
     },
   };
 }
