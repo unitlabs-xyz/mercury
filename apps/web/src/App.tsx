@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MotionConfig } from "motion/react";
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigationType } from "react-router-dom";
+import { onWake, PAUSES_WHEN_IDLE } from "./api/idle";
 import { Login, RequireAuth } from "./auth/Login";
 import { EASE } from "./motion/config";
 
@@ -34,6 +35,19 @@ const GlobalPanels = lazy(() => import("./app/Panels").then((m) => ({ default: m
 const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchOnWindowFocus: false, retry: 1 } },
 });
+
+/*
+ * The first input after an idle spell reads every poll that stopped for it
+ * (`api/idle.ts`): what is on screen is minutes old, and a stopped poll only
+ * starts again after a read of its own.
+ */
+onWake(
+  () =>
+    void queryClient.refetchQueries({
+      type: "active",
+      predicate: (query) => query.meta?.[PAUSES_WHEN_IDLE] === true,
+    }),
+);
 
 /** Holds the page ground while a route chunk arrives, so nothing flashes white. */
 const RouteFallback = () => <div className="min-h-dvh bg-page" />;

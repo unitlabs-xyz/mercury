@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { usePrivy } from "@privy-io/react-auth";
 import { useQuery } from "@tanstack/react-query";
 import type {
@@ -11,8 +12,9 @@ import type {
 import type { ActivityReceipt } from "@mercury/view";
 import { SAMPLE_NO_LOGIN } from "../dev/sample";
 import { apiFetch } from "./client";
+import { whileActive } from "./idle";
 import { LIVE } from "./live";
-import { ALL_WALLETS, WALLET_HEADER } from "./wallet-choice";
+import { ALL_WALLETS, chosenWallet, subscribeChoice, WALLET_HEADER } from "./wallet-choice";
 
 /**
  * The app's reads from our own API.
@@ -35,14 +37,20 @@ export const useSignedIn = (): boolean => {
   return SAMPLE_NO_LOGIN || (ready && authenticated);
 };
 
-/** Holdings and cash, as the server last recorded them. A read writes nothing:
- * the books are brought level with the chain by the background sync. */
-export const usePortfolio = () => {
+/**
+ * Holdings and cash, as the server last recorded them. A read writes nothing:
+ * the books are brought level with the chain by the background sync.
+ *
+ * `read: false` asks for nothing and only listens: what the page holding the
+ * read already has, for a part of the screen that must not add a poll of its
+ * own, such as the header on every page.
+ */
+export const usePortfolio = (opts: { readonly read?: boolean } = {}) => {
   const signedIn = useSignedIn();
   return useQuery({
     queryKey: ["api", "portfolio"],
     queryFn: () => apiFetch<Portfolio>("/v1/portfolio"),
-    enabled: signedIn,
+    enabled: signedIn && opts.read !== false,
     ...LIVE,
     retry: (attempt) => attempt < 1,
   });
@@ -71,16 +79,17 @@ export const usePortfolioHistory = (range: HistoryRange, wallet?: typeof ALL_WAL
       ),
     enabled: signedIn,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    ...whileActive(60_000),
   });
 };
 
-export const useMoney = () => {
+/** `read: false` asks for nothing and only listens, as `usePortfolio`'s does. */
+export const useMoney = (opts: { readonly read?: boolean } = {}) => {
   const signedIn = useSignedIn();
   return useQuery({
     queryKey: ["api", "money"],
     queryFn: () => apiFetch<Money>("/v1/money"),
-    enabled: signedIn,
+    enabled: signedIn && opts.read !== false,
     ...LIVE,
   });
 };
@@ -149,21 +158,34 @@ export const usePortfolioSummary = (enabled: boolean) => {
     queryFn: () => apiFetch<PortfolioSummary>("/v1/portfolio/summary"),
     enabled: signedIn && enabled,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    ...whileActive(60_000),
   });
 };
 
 /**
- * Every wallet at once, live, whichever is chosen: what the wallet cards on
- * Home show while it is open. The live read the summary falls back from.
+ * Every wallet at once, live, whichever is chosen. Each read of it reads every
+ * wallet on the chain, so it is for what needs every wallet's live figures,
+ * such as every loan together.
+ *
+ * With every wallet chosen, it is the page's own read (`usePortfolio`), the
+ * same query rather than a second request for the same answer.
+ *
+ * `everyMs` reads it that often instead, and not again on focus: for a figure
+ * that a few minutes do not change the meaning of, such as each wallet's share.
  */
-export const useAllWalletsPortfolio = (enabled: boolean) => {
+export const useAllWalletsPortfolio = (enabled: boolean, opts: { readonly everyMs?: number } = {}) => {
   const signedIn = useSignedIn();
+  const together = useSyncExternalStore(subscribeChoice, chosenWallet, chosenWallet) === ALL_WALLETS;
   return useQuery({
-    queryKey: ["api", "portfolio", "all"],
-    queryFn: () => apiFetch<Portfolio>("/v1/portfolio", { headers: { [WALLET_HEADER]: ALL_WALLETS } }),
+    queryKey: together ? ["api", "portfolio"] : ["api", "portfolio", ALL_WALLETS],
+    queryFn: () =>
+      together
+        ? apiFetch<Portfolio>("/v1/portfolio")
+        : apiFetch<Portfolio>("/v1/portfolio", { headers: { [WALLET_HEADER]: ALL_WALLETS } }),
     enabled: signedIn && enabled,
-    ...LIVE,
+    ...(opts.everyMs === undefined
+      ? LIVE
+      : { staleTime: opts.everyMs, ...whileActive(opts.everyMs), refetchOnWindowFocus: false }),
     retry: (attempt) => attempt < 1,
   });
 };

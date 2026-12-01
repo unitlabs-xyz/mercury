@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { AnimatePresence, LayoutGroup, motion, useReducedMotion, type Variants } from "motion/react";
-import { usd, walletCards, walletSeries, walletSlices, type Series } from "@mercury/view";
+import { usd, walletSeries, type Series } from "@mercury/view";
 import { actingLabel, ALL_WALLETS, useActingWallet, type WalletChoice } from "../api/acting-wallet";
-import { useAllWalletsPortfolio, usePortfolioSummary } from "../api/hooks";
 import { shortAddress, walletName } from "../api/wallets";
 import { EASE } from "../motion/config";
 import { Check, ChevronDown, Cog } from "../ui/icons";
 import { usePanels } from "./Panels";
 import { seriesColor } from "./portfolio/Wallets";
+import { useWalletFigures } from "./portfolio/WalletSplit";
 
 /** One row of the menu: a wallet, or every wallet together. */
 interface Option {
@@ -95,11 +95,9 @@ export const WalletSwitcher = () => {
   const trigger = useRef<HTMLButtonElement>(null);
   const items = useRef<(HTMLButtonElement | null)[]>([]);
 
-  // What each wallet holds: from the database, and live only if Home already read it. Nothing on
-  // the chain is read for the header.
-  const summary = usePortfolioSummary(linked.length > 0);
-  const live = useAllWalletsPortfolio(false);
-  const slices = summary.data === undefined ? [] : walletSlices(walletCards(summary.data, live.data));
+  // What each wallet holds, the same figures the Wallets card shows. The header only listens to the
+  // reads already at hand and asks the chain for nothing of its own.
+  const slices = useWalletFigures(false) ?? [];
   const byId = new Map(slices.map((s) => [s.id, s]));
 
   let linkedIndex = 0;

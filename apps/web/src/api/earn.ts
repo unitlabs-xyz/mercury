@@ -2,6 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { apiFetch } from "./client";
 import { useSignedIn } from "./hooks";
 import { refreshAfterChain } from "./settle";
+import { whileActive } from "./idle";
 import { claimWallet, forgetConfirm, rememberConfirm, usePendingConfirms } from "./pending-confirm";
 import { useTransactionSigner } from "./signer";
 import { reasonOf, runSteps } from "../app/earn/moves";
@@ -148,7 +149,7 @@ export const useEarn = () => {
     },
     enabled: signedIn,
     staleTime: 20_000,
-    refetchInterval: 60_000,
+    ...whileActive(60_000),
   });
 };
 

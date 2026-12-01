@@ -27,9 +27,16 @@ export const AccountMenu = () => {
   const signedIn = useSignedIn();
   const { user, logout } = usePrivy();
   const auth = useAuthModal();
-  const money = useMoney();
-  const portfolio = usePortfolio();
   const [open, setOpen] = useState(false);
+  /*
+   * Read while the menu is open, and otherwise only listened to: the bar is on
+   * every page, and the cash and address are shown only inside the menu. Both
+   * read the chain, so polling them closed was two chain reads every thirty
+   * seconds on every page, for nothing on screen. A page that reads them itself
+   * (Home, Money) has them here at once.
+   */
+  const money = useMoney({ read: open });
+  const portfolio = usePortfolio({ read: open });
   const [copied, setCopied] = useState(false);
   const [acked, ack] = useUsdcAck();
   // The USDC-only note, opened from the address before it can be copied.

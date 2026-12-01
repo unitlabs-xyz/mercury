@@ -2,6 +2,7 @@ import { Link } from "react-router-dom";
 import { STAGES, STAGE_LABEL, alarmFor, fallUntil, usd, type Alarm } from "@mercury/view";
 import { useActingWallet } from "../api/acting-wallet";
 import { useBorrow, type Health } from "../api/borrow";
+import { usePortfolioSummary } from "../api/hooks";
 import { walletName } from "../api/wallets";
 import { Alert } from "../ui/icons";
 
@@ -13,10 +14,27 @@ import { Alert } from "../ui/icons";
  * The chosen wallet's loan gets the whole of it: where the loan is on the road
  * from healthy to a sale, how far a fall would take it to the next stage, and
  * the repayment that walks it back.
+ *
+ * The loan is read live, every minute, only for a wallet that has one. Most
+ * people owe nothing, and reading Kamino every minute on every page for them
+ * was a chain read for nothing. A wallet has one when the loan this app
+ * already read shows debt (the Borrowing card, the borrow sheet, or a loan
+ * just taken, since every read is refreshed after a transaction), or when the
+ * database's hourly reading does. A loan taken elsewhere in the last hour that
+ * no page has read yet waits for that reading here; the loan watch warns
+ * about it by email and in the inbox regardless.
  */
 export const LoanAlert = () => {
   const { acting } = useActingWallet();
-  const borrow = useBorrow();
+  // From the database alone, so cheap to poll on every page.
+  const summary = usePortfolioSummary(acting.kind !== "all");
+  const shown =
+    acting.kind === "linked" ? acting.wallet.id : acting.kind === "mercury" ? acting.wallet?.id : null;
+  const books = summary.data?.wallets.find((w) => w.id === shown);
+  const recorded = books !== undefined && (Number(books.debtUsd) > 0 || books.loanHealth !== null);
+  // What this app already read of the loan, asked for by nothing here.
+  const known = useBorrow({ read: false });
+  const borrow = useBorrow({ read: recorded || (known.data?.debtUsd ?? 0) > 0 });
 
   const owner = acting.kind === "linked" ? walletName(acting.wallet) : null;
   const alarm = borrow.data ? alarmFor(borrow.data, owner) : null;

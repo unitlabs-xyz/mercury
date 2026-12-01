@@ -2,6 +2,7 @@ import { useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiFetch } from "./client";
 import { useSignedIn } from "./hooks";
+import { whileActive } from "./idle";
 import { ALL_WALLETS, chosenWallet, subscribeChoice } from "./wallet-choice";
 import { refreshAfterChain } from "./settle";
 import { claimWallet, forgetConfirm, rememberConfirm, usePendingConfirms } from "./pending-confirm";
@@ -22,17 +23,22 @@ const confirmSentLoan = ({ signature, action, wallet }: SentLoan) =>
     body: JSON.stringify({ signature, action }),
   });
 
-/** The account's Kamino position and what it can spend: cash plus what it could borrow. */
-export const useBorrow = () => {
+/**
+ * The account's Kamino position and what it can spend: cash plus what it could borrow.
+ *
+ * `read: false` asks for nothing and only listens, as `usePortfolio`'s does: the loan
+ * alarm on every page, for a wallet that owes nothing, has no loan to read.
+ */
+export const useBorrow = (opts: { readonly read?: boolean } = {}) => {
   const signedIn = useSignedIn();
   // A loan is one wallet's: every wallet at once has no position to read, and the server says so with a 400.
   const all = useSyncExternalStore(subscribeChoice, chosenWallet, chosenWallet) === ALL_WALLETS;
   return useQuery({
     queryKey: ["api", "borrow"],
     queryFn: async () => borrowFromWire(await apiFetch<BorrowWire>("/v1/borrow")),
-    enabled: signedIn && !all,
+    enabled: signedIn && !all && opts.read !== false,
     staleTime: 20_000,
-    refetchInterval: 60_000,
+    ...whileActive(60_000),
   });
 };
 

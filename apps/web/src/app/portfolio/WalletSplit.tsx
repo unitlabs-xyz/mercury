@@ -1,7 +1,8 @@
 import { useState } from "react";
+import type { Portfolio } from "@mercury/types";
 import { arcs, ringPath, sharePct, usd, walletCards, walletSlices, type WalletSlice } from "@mercury/view";
 import { useActingWallet } from "../../api/acting-wallet";
-import { useAllWalletsPortfolio, usePortfolioSummary } from "../../api/hooks";
+import { useAllWalletsPortfolio, usePortfolio, usePortfolioSummary } from "../../api/hooks";
 import { RailHead } from "../../ui/ds";
 import { Move } from "./HexAllocation";
 import { Skeleton } from "./ui";
@@ -9,6 +10,38 @@ import { seriesColor } from "./Wallets";
 
 const SIZE = 208;
 const GEOMETRY = { cx: SIZE / 2, cy: SIZE / 2, outer: 100, inner: 76 };
+
+/**
+ * How often the Wallets card reads every wallet live. Each read reads every
+ * wallet on the chain, and a wallet's share of the whole means the same five
+ * minutes later; the wallet being shown is the page's own read, every 30s.
+ */
+const EVERY_WALLET_MS = 5 * 60_000;
+
+/**
+ * Every followed wallet's value, the freshest at hand for each: the wallet
+ * being shown as the page reads it now, then every wallet's live read, then
+ * what the database last read. Null until the database has answered.
+ *
+ * With `read`, every wallet is read live on load and every five minutes: the
+ * Wallets card on Home. Without it nothing is read, only what is already at
+ * hand: the header on every page.
+ */
+export const useWalletFigures = (read: boolean): readonly WalletSlice[] | null => {
+  const { linked } = useActingWallet();
+  const any = linked.length > 0;
+  const summary = usePortfolioSummary(any);
+  const shown = usePortfolio({ read: false });
+  const every = useAllWalletsPortfolio(read && any, { everyMs: EVERY_WALLET_MS });
+  if (summary.data === undefined) return null;
+  const byId = new Map<string, NonNullable<Portfolio["wallets"]>[number]>();
+  for (const w of every.data?.wallets ?? []) byId.set(w.walletId, w);
+  for (const w of shown.data?.wallets ?? []) byId.set(w.walletId, w);
+  const live = shown.data ?? every.data;
+  return walletSlices(
+    walletCards(summary.data, live === undefined ? undefined : { ...live, wallets: [...byId.values()] }),
+  );
+};
 
 /** Today's move in dollars, from the wallet's value and its percentage change; null when there is none. */
 const moveOf = (s: WalletSlice): number | null =>
@@ -21,13 +54,10 @@ const moveOf = (s: WalletSlice): number | null =>
  */
 export const WalletSplit = () => {
   const { linked } = useActingWallet();
-  const any = linked.length > 0;
-  const summary = usePortfolioSummary(any);
-  const live = useAllWalletsPortfolio(any);
+  const slices = useWalletFigures(true);
   const [hot, setHot] = useState<string | null>(null);
-  if (!any) return null;
+  if (linked.length === 0) return null;
 
-  const slices = summary.data === undefined ? null : walletSlices(walletCards(summary.data, live.data));
   const total = slices?.reduce((s, w) => s + (w.value > 0 ? w.value : 0), 0) ?? 0;
   const pieces = arcs((slices ?? []).map((s) => (s.value > 0 ? s.value : 0)));
   const several = pieces.filter((p) => p.end > p.start).length > 1;
