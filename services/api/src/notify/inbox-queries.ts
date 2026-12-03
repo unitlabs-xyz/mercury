@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gt, isNull, lt, lte, sql } from "drizzle-orm";
+import { and, count, desc, eq, gt, inArray, isNull, lt, lte, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import { activities, instruments, notifications, tokens, wallets } from "../db/schema.js";
 import { followed } from "../wallets/active.js";
@@ -93,13 +93,27 @@ export async function markRead(db: Db, userId: string, id: string, now: Date): P
   return updated.length === 1;
 }
 
-/** Everything up to the newest item the panel showed. Returns how many changed. */
+/**
+ * Everything up to the newest item the panel showed. Returns how many changed.
+ * Only what the panel could show: an unlinked wallet's notices are hidden, not
+ * read, and come back unread if it is linked again.
+ */
 export async function markAllRead(db: Db, userId: string, upTo: Date, now: Date): Promise<number> {
+  const shown = db
+    .select({ id: activities.id })
+    .from(activities)
+    .innerJoin(wallets, eq(wallets.id, activities.walletId))
+    .where(and(eq(activities.userId, userId), followed));
   const updated = await db
     .update(notifications)
     .set({ readAt: now })
     .where(
-      and(eq(notifications.userId, userId), isNull(notifications.readAt), lte(notifications.createdAt, upTo)),
+      and(
+        eq(notifications.userId, userId),
+        isNull(notifications.readAt),
+        lte(notifications.createdAt, upTo),
+        inArray(notifications.activityId, shown),
+      ),
     )
     .returning({ id: notifications.id });
   return updated.length;

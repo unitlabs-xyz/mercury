@@ -586,6 +586,18 @@ describe("which wallet a write is for", () => {
     }
   });
 
+  it("shows an order only while its wallet is followed: not once unlinked, nor once deleted", async () => {
+    const h = await signedInWithLinked();
+    const { orderId } = (await (await h.postAs(h.linkedId, "/v1/orders", order)).json()) as {
+      orderId: string;
+    };
+    expect((await h.get(`/v1/orders/${orderId}`)).status).toBe(200);
+    await h.db.update(wallets).set({ unlinkedAt: new Date() }).where(eq(wallets.id, h.linkedId));
+    expect((await h.get(`/v1/orders/${orderId}`)).status).toBe(404);
+    await h.db.delete(wallets).where(eq(wallets.id, h.linkedId));
+    expect((await h.get(`/v1/orders/${orderId}`)).status).toBe(404);
+  });
+
   it("lets a linked wallet through to a loan, Earn and a send, which now act for it", async () => {
     const h = await signedInWithLinked();
     for (const path of ["/v1/borrow/transactions", "/v1/earn/transactions", "/v1/money/send/quote"]) {

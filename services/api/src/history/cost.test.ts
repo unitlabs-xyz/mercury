@@ -429,7 +429,7 @@ describe("costWallet, a first costing", () => {
     await s.found({ kind: "in", amount: tokensOf(1), at: day(5), sourceOwner: "Exchange111" });
     await costWallet({ ...deps(s.db, pastOf({}).past), board: boardOf(D(321)) }, s.walletId, NOW);
     const [lot] = await s.chainLots();
-    expect(lot).toMatchObject({ estimateSource: "link_day_price" });
+    expect(lot).toMatchObject({ estimateSource: "today_price" });
     expect(D(lot!.unitCostUsd).toString()).toBe("321");
   });
 
@@ -451,7 +451,7 @@ describe("costWallet, a first costing", () => {
     const { past, asked } = pastOf({ TSLA: "fail" });
     await costWallet({ ...deps(s.db, past, { skipPast: true }), board: boardOf(D(99)) }, s.walletId, NOW);
     expect(asked).toEqual([]);
-    expect((await s.chainLots())[0]).toMatchObject({ estimateSource: "link_day_price" });
+    expect((await s.chainLots())[0]).toMatchObject({ estimateSource: "today_price" });
   });
 
   it("credits the dividends held lots earned since, dated and found in history, never as news", async () => {

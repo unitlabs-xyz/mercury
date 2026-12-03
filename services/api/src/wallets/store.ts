@@ -1,6 +1,14 @@
-import { and, asc, count, desc, eq, gt, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gt, inArray, isNotNull, isNull, like, lt, sql } from "drizzle-orm";
 import type { Db } from "../db/client.js";
-import { loanAlerts, walletLinkChallenges, walletStreams, wallets, type Wallet } from "../db/schema.js";
+import {
+  basketAccounts,
+  basketActions,
+  loanAlerts,
+  walletLinkChallenges,
+  walletStreams,
+  wallets,
+  type Wallet,
+} from "../db/schema.js";
 import { logger } from "../log/index.js";
 import { queueHistory } from "../history/queue.js";
 import { CHALLENGE_TTL_MS, linkMessage, linkNonce } from "./message.js";
@@ -242,7 +250,8 @@ export async function completeLink(
     if (check.existing !== null) {
       [wallet] = await tx
         .update(wallets)
-        .set({ unlinkedAt: null, linkedAt: input.now })
+        // Linked is viewed: on the fast polling tier at once, not left on the hourly one its unlinked weeks put it on.
+        .set({ unlinkedAt: null, linkedAt: input.now, lastViewedAt: input.now })
         .where(eq(wallets.id, check.existing.id))
         .returning();
       // Deleted since the check, which the shared lock rules out; refused rather than half-linked if it ever is.
@@ -258,6 +267,7 @@ export async function completeLink(
           kind: "external",
           isPrimary: false,
           linkedAt: input.now,
+          lastViewedAt: input.now,
         })
         .onConflictDoNothing()
         .returning();
@@ -357,6 +367,24 @@ export async function unlinkWallet(
     if (target.isPrimary) return { kind: "primary" } as const;
 
     if (input.deleteHistory) {
+      /*
+       * Its baskets' smart accounts, kept to recognise money moving into them:
+       * keyed by the person and the account, not the wallet, so no foreign key
+       * takes them. Found through the basket actions the wallet owned.
+       */
+      const owned = tx
+        .selectDistinct({ portfolioId: basketActions.portfolioId })
+        .from(basketActions)
+        .where(
+          and(
+            eq(basketActions.userId, input.userId),
+            like(basketActions.ownerAccountId, `%:${target.address}`),
+            isNotNull(basketActions.portfolioId),
+          ),
+        );
+      await tx
+        .delete(basketAccounts)
+        .where(and(eq(basketAccounts.userId, input.userId), inArray(basketAccounts.portfolioId, owned)));
       await tx.delete(wallets).where(eq(wallets.id, target.id));
     } else if (target.unlinkedAt === null) {
       await tx.update(wallets).set({ unlinkedAt: input.now }).where(eq(wallets.id, target.id));

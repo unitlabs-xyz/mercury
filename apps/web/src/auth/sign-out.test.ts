@@ -32,4 +32,17 @@ describe("forgetAccount", () => {
     expect(chosenWallet()).toBeNull();
     expect(session.items.has("mercury.wallet")).toBe(false);
   });
+
+  it("forgets the wallet chosen when the app opens signed out, a session that ended while the tab was closed", async () => {
+    const session = storage({ "mercury.wallet": "phantom" });
+    vi.stubGlobal("sessionStorage", session);
+    vi.stubGlobal("localStorage", storage());
+    vi.resetModules();
+    const { forgetWhenSignedOut } = await import("./sign-out");
+    const { chosenWallet } = await import("../api/wallet-choice");
+    forgetWhenSignedOut(true);
+    expect(chosenWallet()).toBe("phantom");
+    forgetWhenSignedOut(false);
+    expect(chosenWallet()).toBeNull();
+  });
 });

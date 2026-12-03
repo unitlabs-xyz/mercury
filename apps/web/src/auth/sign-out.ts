@@ -18,3 +18,12 @@ export const forgetAccount = (queries: { clear(): void }): void => {
   queries.clear();
   forgetChosenWallet();
 };
+
+/**
+ * Signed out however the tab came to be: a session that ended while it was
+ * closed is never seen ending, so a reload signed out forgets the wallet
+ * chosen in it too, rather than sending it with the next sign-in's first request.
+ */
+export const forgetWhenSignedOut = (authenticated: boolean): void => {
+  if (!authenticated) forgetChosenWallet();
+};

@@ -110,8 +110,20 @@ describe("forWallet", () => {
     body: "Your stocks have fallen.",
   };
 
-  it("leaves a loan in the Mercury wallet as it always read", () => {
+  it("leaves a loan in the Mercury wallet as it always read, for someone with only that wallet", () => {
     expect(forWallet(alert, { kind: "privy_embedded", label: null, address: "Mercury111" })).toBe(alert);
+  });
+
+  it("names a loan in the Mercury wallet once the account has linked another, so two loans can be told apart", () => {
+    const told = forWallet(alert, {
+      kind: "privy_embedded",
+      label: null,
+      address: "Mercury111",
+      accountHasLinked: true,
+    });
+    expect(told.title).toBe("Liquidation risk · Mercury wallet");
+    expect(told.subject).toBe("Repay now, or your shares will be sold (Mercury wallet)");
+    expect(told.body).toBe("Your stocks have fallen. This loan is in your Mercury wallet.");
   });
 
   it("names a linked wallet by what the person called it", () => {

@@ -516,6 +516,12 @@ describe("estimateLine and estimateMark", () => {
     );
   });
 
+  it("says a cost from today's price is today's, not the price when the wallet was linked", () => {
+    expect(estimateLine({ estimatedCostUsd: "120", estimateSource: "today_price" })).toBe(
+      "Estimated from today's price: no earlier price was found",
+    );
+  });
+
   it("still says so when the server named no source", () => {
     expect(estimateLine({ estimatedCostUsd: "1", estimateSource: null })).toBe(
       "Part of this cost is estimated",

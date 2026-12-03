@@ -1,4 +1,5 @@
 import { useActingWallet } from "../api/acting-wallet";
+import { basketOwnerContext } from "./baskets/owner-context";
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useIdentityToken, usePrivy } from "@privy-io/react-auth";
@@ -426,7 +427,7 @@ export const Basket = () => {
   const exitAction = useBasketExitAction(slug, toMercury);
   const activity = useBasketActivity(slug, enrolled);
   const queryClient = useQueryClient();
-  const ownerContext = `${slug}:${user?.id ?? ""}:${address ?? ""}`;
+  const ownerContext = basketOwnerContext(slug, user?.id, address ?? undefined, acting);
   const previousOwnerContext = useRef(ownerContext);
   useEffect(() => {
     if (previousOwnerContext.current === ownerContext) return;

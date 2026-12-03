@@ -144,6 +144,9 @@ export async function watchAllLoans(
     // pace: a loan Mercury cannot act for gets no slower a check.
     .where(followed);
 
+  // The accounts with a linked wallet followed: their Mercury wallet's loan is named in its alerts too.
+  const hasLinked = new Set(rows.filter((r) => r.kind === "external").map((r) => r.userId));
+
   let loans = 0;
   let alerted = 0;
   let delivered = 0;
@@ -215,7 +218,8 @@ export async function watchAllLoans(
         const shown = (existing?.shown ?? null) as Health | null;
 
         const found = alertFor(told, summary);
-        const alert = found === null ? null : forWallet(found, row);
+        const alert =
+          found === null ? null : forWallet(found, { ...row, accountHasLinked: hasLinked.has(row.userId) });
         if (alert === null) {
           // Still record a return to health, so a relapse is worth saying again.
           if (told !== null && summary.health === "healthy") {

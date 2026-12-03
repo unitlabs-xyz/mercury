@@ -4,6 +4,8 @@ import { mercuryWallet, testDb } from "../db/testing.js";
 import type { Db } from "../db/client.js";
 import {
   activities,
+  basketAccounts,
+  basketActions,
   historyJobs,
   loanAlerts,
   walletStreams,
@@ -484,6 +486,23 @@ describe("linking a wallet again", () => {
     expect(await db.select().from(activities).where(eq(activities.walletId, phantom.id))).toHaveLength(1);
   });
 
+  it("counts linking, and linking again, as viewing it, so it is read on the fast tier at once", async () => {
+    const db = await testDb();
+    const { userId } = await person(db, "did:privy:a");
+    const phantom = await linked(db, userId);
+    const viewed = async () =>
+      (await db.select().from(wallets).where(eq(wallets.id, phantom.id)))[0]!.lastViewedAt;
+    expect(await viewed()).toEqual(NOW);
+    // Unlinked for weeks, and last viewed long before that.
+    await db
+      .update(wallets)
+      .set({ lastViewedAt: new Date(0) })
+      .where(eq(wallets.id, phantom.id));
+    await unlinkWallet(db, { userId, walletId: phantom.id, deleteHistory: false, now: NOW });
+    await linkWith(db, userId, phantom, { now: later(60_000) });
+    expect(await viewed()).toEqual(later(60_000));
+  });
+
   it("queues the linked wallet's past to be read, in the same step as linking it", async () => {
     const db = await testDb();
     const { userId } = await person(db, "did:privy:a");
@@ -693,6 +712,34 @@ describe("unlinkWallet", () => {
     const [kept] = await db.select().from(orders).where(eq(orders.id, order!.id));
     expect(kept!.walletId).toBeNull();
     expect((await linkWith(db, bob.userId, phantom)).kind).toBe("linked");
+  });
+
+  it("deletes its baskets' smart accounts with it, and keeps the Mercury wallet's", async () => {
+    const db = await testDb();
+    const { userId } = await person(db, "did:privy:a");
+    const phantom = await linked(db, userId);
+    const [mercury] = await db.select().from(wallets).where(eq(wallets.userId, userId));
+    const action = (owner: string, portfolioId: string) => ({
+      userId,
+      slug: "nvidia",
+      kind: "deposit",
+      ownerAccountId: `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:${owner}`,
+      strategyId: "s",
+      payload: {},
+      portfolioId,
+    });
+    await db
+      .insert(basketActions)
+      .values([action(phantom.address, "p-linked"), action(mercury!.address, "p-mercury")]);
+    await db.insert(basketAccounts).values([
+      { userId, address: "VaultOfTheLinked111111111111111111111111111", portfolioId: "p-linked" },
+      { userId, address: "VaultOfMercury11111111111111111111111111111", portfolioId: "p-mercury" },
+    ]);
+
+    await unlinkWallet(db, { userId, walletId: phantom.id, deleteHistory: true, now: NOW });
+
+    const left = await db.select().from(basketAccounts).where(eq(basketAccounts.userId, userId));
+    expect(left.map((r) => r.portfolioId)).toEqual(["p-mercury"]);
   });
 
   it("can delete the history of a wallet that was already unlinked", async () => {

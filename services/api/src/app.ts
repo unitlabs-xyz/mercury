@@ -18,7 +18,13 @@ import { createSolanaRpc } from "@solana/kit";
 import { USDC_MINT } from "@mercury/chain";
 import { BASKETS } from "./baskets.js";
 import { requireAuth, type AuthDeps } from "./auth/middleware.js";
-import { actingWallet, mercuryWalletOnly, oneWalletToAct, writerOf } from "./wallets/acting.js";
+import {
+  actingWallet,
+  followedWallets,
+  mercuryWalletOnly,
+  oneWalletToAct,
+  writerOf,
+} from "./wallets/acting.js";
 import { requestId } from "./telemetry/request-id.js";
 import { logger } from "./log/index.js";
 import type { ReadDeps } from "./deps.js";
@@ -456,8 +462,18 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
   });
 
   app.get("/v1/orders/:id", async (c) => {
-    const order = await read.orders.byId(c.get("identity").userId, c.req.param("id"));
-    return order === null ? c.json(fail("not_found", "Unknown order."), 404) : c.json(order);
+    const userId = c.get("identity").userId;
+    const order = await read.orders.byId(userId, c.req.param("id"));
+    if (order === null) return c.json(fail("not_found", "Unknown order."), 404);
+    /*
+     * Nothing about a wallet that isn't followed is shown: an unlinked one's
+     * orders are hidden with the rest of it, and one deleted with "Unlink and
+     * delete history" keeps its orders only for the books (`wallet_id` null).
+     */
+    const shown =
+      order.walletId !== null &&
+      (await followedWallets(auth.db, userId)).some((w) => w.id === order.walletId);
+    return shown ? c.json(order) : c.json(fail("not_found", "Unknown order."), 404);
   });
 
   /**

@@ -186,7 +186,8 @@ export function pricer(deps: CostDeps, linkedAt: Date) {
       if (linkDay !== null) return { price: linkDay, source: "link_day_price" };
       const board = (await deps.board.pricesFor([stock.mint])).get(stock.mint);
       const today = board?.pricePerShare ?? null;
-      return today === null ? null : { price: today, source: "link_day_price" };
+      // Today's, and said so: not the price when the wallet was linked, which nothing here answered.
+      return today === null ? null : { price: today, source: "today_price" };
     },
   };
 }

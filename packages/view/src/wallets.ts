@@ -355,6 +355,7 @@ const ESTIMATED_FROM: Record<EstimateSource, string> = {
   link_day_price: "Estimated from the price when you linked this wallet",
   own_wallet: "The cost it had in your other wallet",
   token_price: "Estimated from what the stock swapped for it was worth then",
+  today_price: "Estimated from today's price: no earlier price was found",
 };
 
 /**

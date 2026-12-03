@@ -327,9 +327,10 @@ describe("watchAllLoans, linked wallets", () => {
     const summary = await watchAllLoans(db, depsFor({ [ADDRESS]: "60", [PHANTOM]: "60" }, notifier), NOW);
 
     expect(summary).toMatchObject({ loans: 2, alerted: 2 });
+    // Both named: with a loan in each, "your loan" alone would not say which.
     expect(sent.map((n) => n.subject).sort()).toEqual([
-      "Your loan is past its safe limit",
       "Your loan is past its safe limit (7EYn…awMs)",
+      "Your loan is past its safe limit (Mercury wallet)",
     ]);
     expect(await db.select().from(loanAlerts)).toHaveLength(2);
   });

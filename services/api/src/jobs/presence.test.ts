@@ -99,4 +99,26 @@ describe("cadence, with a wallet's own idle interval", () => {
     p.seen("Linked");
     expect(c.due("Linked")).toBe(true);
   });
+
+  it("keeps a linked wallet to its own interval while someone looks at it, where the job says so, and the Mercury wallet still every pass", () => {
+    let now = 0;
+    const p = presence({ now: () => now });
+    const c = cadence({
+      here: p,
+      idleMs: 30_000,
+      now: () => now,
+      spread: () => 0,
+      idleFor: (wallet) => (wallet === "Linked" ? 5 * 60_000 : undefined),
+      hereReadsLinked: false,
+    });
+    c.read("Linked");
+    c.read("Mercury");
+    now = 10_000;
+    p.seen("Linked");
+    p.seen("Mercury");
+    expect(c.due("Linked")).toBe(false);
+    expect(c.due("Mercury")).toBe(true);
+    now = 5 * 60_000;
+    expect(c.due("Linked")).toBe(true);
+  });
 });

@@ -103,6 +103,8 @@ export interface LoanWallet {
   readonly kind: "privy_embedded" | "external";
   readonly label: string | null;
   readonly address: string;
+  /** Whether the account has a linked wallet too: then a loan in the Mercury wallet is named as well. */
+  readonly accountHasLinked?: boolean;
 }
 
 /** A linked wallet's name: what the person called it, or its first and last four characters. */
@@ -118,11 +120,22 @@ export const loanWalletName = (wallet: Pick<LoanWallet, "label" | "address">): s
  * Named, because the person may have a loan in more than one wallet and has to
  * know which to repay. And told where it can be done: Mercury builds the repay
  * or the collateral on the web, and the linked wallet approves it in its own
- * pop-up, which the phone cannot ask for. A loan in the Mercury wallet reads
- * as it always has.
+ * pop-up, which the phone cannot ask for.
+ *
+ * A loan in the Mercury wallet reads as it always has for someone with only
+ * that wallet, and is named too once they have linked another: with a loan in
+ * each, "your loan" no longer says which.
  */
 export const forWallet = (alert: Alert, wallet: LoanWallet): Alert => {
-  if (wallet.kind !== "external") return alert;
+  if (wallet.kind !== "external") {
+    if (wallet.accountHasLinked !== true) return alert;
+    return {
+      ...alert,
+      title: `${alert.title} · Mercury wallet`,
+      subject: `${alert.subject} (Mercury wallet)`,
+      body: `${alert.body} This loan is in your Mercury wallet.`,
+    };
+  }
   const name = loanWalletName(wallet);
   return {
     ...alert,

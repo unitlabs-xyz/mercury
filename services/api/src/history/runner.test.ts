@@ -525,7 +525,7 @@ describe("costPass", () => {
     expect(await pass()).toBe("first costing: 1 lots, 0 dividends from 1 movements");
     expect(asked).toBe(PAST_GIVE_UP_AFTER);
     const [lot] = await s.db.select().from(lots).where(eq(lots.walletId, s.walletId));
-    expect(lot).toMatchObject({ estimateSource: "link_day_price" });
+    expect(lot).toMatchObject({ estimateSource: "today_price" });
     expect(D(lot!.unitCostUsd).toString()).toBe("77");
   });
 });

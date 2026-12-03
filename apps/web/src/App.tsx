@@ -5,7 +5,7 @@ import { Suspense, lazy, useEffect, useLayoutEffect, useRef } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigationType } from "react-router-dom";
 import { onWake, PAUSES_WHEN_IDLE } from "./api/idle";
 import { Login, RequireAuth } from "./auth/Login";
-import { forgetAccount, sessionEnded } from "./auth/sign-out";
+import { forgetAccount, forgetWhenSignedOut, sessionEnded } from "./auth/sign-out";
 import { EASE } from "./motion/config";
 
 /**
@@ -80,6 +80,7 @@ const ForgetOnSignOut = () => {
   useEffect(() => {
     if (!ready) return;
     if (sessionEnded(signedIn.current, authenticated)) forgetAccount(queryClient);
+    forgetWhenSignedOut(authenticated);
     signedIn.current = authenticated;
   }, [ready, authenticated]);
   return null;

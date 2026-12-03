@@ -60,6 +60,13 @@ export const cadence = (opts: {
    * undefined keeps `idleMs`. Its owner being here still reads it every pass.
    */
   readonly idleFor?: (wallet: string) => number | undefined;
+  /**
+   * Whether a wallet with its own interval (a linked wallet) is read every pass
+   * while its owner is here, as any other is. False keeps it to its interval
+   * all the same: what `wallet-events` does, where the spec reads a linked
+   * wallet every five minutes or hourly when polling, being looked at or not.
+   */
+  readonly hereReadsLinked?: boolean;
   readonly now?: () => number;
   /** Where in the first window a wallet is first due. A stable hash of the address when left out. */
   readonly spread?: (wallet: string) => number;
@@ -71,11 +78,13 @@ export const cadence = (opts: {
   const lastRead = new Map<string, number>();
   return {
     due: (wallet: string) => {
-      if (opts.here.here(wallet)) return true;
+      const ownInterval = opts.idleFor?.(wallet);
+      if (opts.here.here(wallet) && (opts.hereReadsLinked !== false || ownInterval === undefined))
+        return true;
       const last = lastRead.get(wallet);
       return last === undefined
         ? now() - startedAt >= spotOf(wallet)
-        : now() - last >= (opts.idleFor?.(wallet) ?? idleMs);
+        : now() - last >= (ownInterval ?? idleMs);
     },
     read: (wallet: string) => void lastRead.set(wallet, now()),
     spotOf,

@@ -245,6 +245,9 @@ moment it was unlinked, so the gap must be filled before anything is shown as cu
   arrived during the gap have no cost until the reader has priced them, as for a new link.
 - **`loan_alert` starts empty** (it was cleared at unlink), so a loan already in trouble is warned
   about on the first `loan-watch` pass.
+- **`last_viewed_at` is set to now,** as it is on a first link: linking counts as viewing, so the
+  wallet is polled on the fast tier at once rather than the hourly one its unlinked weeks put it on.
+  It only sets how often the wallet is polled; the gap itself is read from the kept cursors.
 
 ## Data
 
@@ -326,10 +329,15 @@ One header, `X-Mercury-Wallet: <wallet id>`, read by a new middleware mounted af
 Mercury wallet" (deposits, funding, the first-loan setup) stays. That split, route by route, is
 most of the work in the build plan.
 
-Read routes (`/v1/portfolio`, `/v1/activity`, loans, the chart) also accept
+Read routes (`/v1/portfolio`, `/v1/activity`, the chart) also accept
 `X-Mercury-Wallet: all`, which sums across every active wallet. One header picks the wallet for
 every route, so there is no query parameter to keep in step with it. Write routes answer `400` to
 `all`.
+
+A loan is the exception. `/v1/borrow` is one wallet's Kamino position, and its LTV and liquidation
+prices mean nothing added to another's, so it answers `400` to `all`. "All wallets" lists every
+loan from `GET /v1/portfolio/summary` instead: each wallet with a loan, its health and its debt,
+and choosing one opens that wallet's loan to repay or borrow.
 
 ## Signing and the relayer
 
@@ -607,10 +615,12 @@ Every share ends with a cost. In order, the first that answers:
 1. exact, from the swap (USDC or USDT left the wallet in the same transaction);
 2. the market price at the arrival's time, from the historical source below;
 3. the earliest price Mercury itself has for the stock (`price_bar`);
-4. the price on the day the wallet was linked.
+4. the price on the day the wallet was linked;
+5. today's price, where none of the above answered (`today_price`).
 
 Everything after the first is marked `~`, with a line saying where the estimate came from ("from
-the price when you linked this wallet"), and every one of them offers "Set cost". A price source
+the price when you linked this wallet", "from today's price: no earlier price was found"), and
+every one of them offers "Set cost". A price source
 that fails is not a missing price: the reader backs off and tries again, and the wallet stays
 "Calculating…" until it answers, giving up to the next rule only after repeated failures. An empty
 answer for a past moment is believed for fifteen minutes and then asked again: Yahoo sometimes
@@ -728,9 +738,9 @@ trade in it is Mercury's, recorded as it settles.
   estimated or entered. Each has "Set cost".
 - **Realised P&L:** for sells made through Mercury, as today.
 - **Sells made elsewhere** (on Jupiter straight from Phantom) take their cost away with them, and
-  their proceeds are counted only if USDC came back in the same transaction, which the token
-  account's history shows. A sale for SOL or another token is valued at that token's price then,
-  marked `~`.
+  their proceeds are counted only if USDC or USDT came back in the same transaction, which the token
+  account's history shows. A sale for SOL or another token claims no realised P&L: the shares leave
+  at their average cost, and no figure is guessed for what they fetched (decided 25 November 2026).
 
 ## Moving holdings into the Mercury wallet
 
@@ -848,9 +858,12 @@ needs history. A linked wallet's loan is fully visible on the first sync.
 
 `loan-watch` warns per wallet, and says each level once in the feed and the inbox; the email is
 tried again each pass until it gets through, without writing the warning into the app again. The email and inbox entry name the wallet by its label (or a
-shortened address), because the person may have two loans and needs to know which to repay, and
-for a linked wallet they add: "Mercury can't act for this wallet. Repay or add collateral from it
-to avoid liquidation."
+shortened address), because the person may have two loans and needs to know which to repay. A
+loan in the Mercury wallet is named "Mercury wallet" once the account has a linked wallet too (with
+only the Mercury wallet, the warning reads as it always has). For a linked wallet they add where
+it can be done: "Repay or add collateral from Mercury on the web, where Phantom main approves it,
+to avoid liquidation." Acting for a linked wallet is web only, because the wallet's own pop-up has
+to sign, so the phone and the email point to the web.
 
 ### History
 
@@ -957,8 +970,9 @@ poll. Tapping it opens the combined "All wallets" view.
   cleared on sign-out: a reload keeps it, and a new visit starts on the Mercury wallet, so a linked
   wallet is shown and asked to sign only when somebody chooses it, never because it was left
   chosen days ago.
-- **"All wallets"** is a read-only view: summed portfolio, combined activity, every loan. Actions
-  are disabled with "Choose a wallet to trade from".
+- **"All wallets"** is a read-only view: summed portfolio, combined activity, every loan (from the
+  summary: each wallet's health and debt, choosing one opens it). Actions are disabled with "Choose a
+  wallet to trade from".
 - **On a linked wallet,** each confirm screen says "You'll approve this in Phantom" (the connected
   wallet's name) above the button, and the button reads "Continue in Phantom".
 - **The move-to-Mercury reminder** is kept light:

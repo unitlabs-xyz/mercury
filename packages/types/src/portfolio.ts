@@ -5,7 +5,8 @@ import { Issuer, Mint, Ratio, Ticker, Usd } from "./primitives.js";
  * Where an estimated cost came from: SOL's price in a swap paid in SOL, the
  * share's market price when it arrived, the earliest price Mercury has, the
  * price when the wallet was linked, the cost it had in another of the
- * person's wallets, or what another stock swapped for it was worth then.
+ * person's wallets, what another stock swapped for it was worth then, or,
+ * where nothing earlier answered, today's price.
  */
 export const EstimateSource = z.enum([
   "sol_price",
@@ -14,6 +15,7 @@ export const EstimateSource = z.enum([
   "link_day_price",
   "own_wallet",
   "token_price",
+  "today_price",
 ]);
 export type EstimateSource = z.infer<typeof EstimateSource>;
 

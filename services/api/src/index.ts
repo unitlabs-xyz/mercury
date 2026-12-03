@@ -472,8 +472,10 @@ const loadTiers = async (log: ReturnType<typeof logger>) => {
    decides one again whenever the stream cannot be trusted. Linked wallets by
    their tier. */
 const syncCadence = cadence({ here, idleFor: tiers.idleFor });
-/* Every pass for the Mercury wallet, as before; linked wallets by their tier. */
-const eventsCadence = cadence({ here, idleMs: 30_000, idleFor: tiers.idleFor });
+/* Every pass for the Mercury wallet, as before; linked wallets by their tier,
+   open on screen or not, as the spec has it: a wallet's balances still move
+   within seconds by position-sync, and this fallback runs when the RPC is strained. */
+const eventsCadence = cadence({ here, idleMs: 30_000, idleFor: tiers.idleFor, hereReadsLinked: false });
 
 let heldAccounts: Watch | null = null;
 const eventsPushed = pushed({
