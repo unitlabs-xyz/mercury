@@ -3,6 +3,7 @@ import { cors } from "hono/cors";
 import { every } from "hono/combine";
 import { httpInstrumentationMiddleware } from "@hono/otel";
 import { allocate, D, DEFAULT_POLICY, toWire } from "@mercury/core";
+import { agreedFee } from "./orders/agreed-fee.js";
 import { ConfirmOrderRequest, CreateOrderRequest, InvestBasketRequest, type ErrorCode } from "@mercury/types";
 import type { Deps } from "./deps.js";
 import { priceOrder, type PriceRequest } from "./pricing.js";
@@ -753,7 +754,8 @@ export function createApp(market: () => Deps, auth: AuthDeps, read: ReadDeps) {
       { quote, owner, feeUsdc: charge.usdc, side: shown.side, selfPaying },
     );
     const transactions = [built];
-    await record("executing", charge.mercury.toString());
+    // The lowest fee of the builds out for this order: an earlier one may yet be the one signed. See `agreedFee`.
+    await record("executing", agreedFee(order, charge.mercury).toString());
     // Settled by the server when the transaction goes out, whether or not this page is open to confirm it.
     read.orderSends?.remember(messageBytes, {
       userId: identity.userId,

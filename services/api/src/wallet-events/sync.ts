@@ -93,6 +93,12 @@ async function syncWallet(
   address: string,
   kind: "privy_embedded" | "external" = "privy_embedded",
 ): Promise<number> {
+  // The link this pass reads for: written for only if the wallet is still linked, by the same link, at the end.
+  const [link] = await db
+    .select({ linkedAt: wallets.linkedAt })
+    .from(wallets)
+    .where(and(eq(wallets.id, walletId), followed));
+  if (link === undefined) return 0;
   const existing = await db.select().from(walletStreams).where(eq(walletStreams.walletId, walletId));
   const byAddress = new Map(existing.map((s) => [s.address, s]));
 
@@ -232,6 +238,19 @@ async function syncWallet(
   }
 
   return db.transaction(async (tx) => {
+    /*
+     * Still followed, by the link this pass began under, with a share lock
+     * that makes an unlink wait for this write. Unlinked since, its feed and
+     * inbox stay as they were. Unlinked and linked again since, its streams
+     * were reset to start from the new link, and this pass's old cursors
+     * written onto them would read months of gap as already seen.
+     */
+    const [still] = await tx
+      .select({ linkedAt: wallets.linkedAt })
+      .from(wallets)
+      .where(and(eq(wallets.id, walletId), followed))
+      .for("share");
+    if (still === undefined || still.linkedAt?.getTime() !== link.linkedAt?.getTime()) return 0;
     let written = 0;
     if (moved.length > 0) {
       const inserted = await tx

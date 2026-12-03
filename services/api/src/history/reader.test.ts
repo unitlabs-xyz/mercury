@@ -14,6 +14,7 @@ import {
 import { KAMINO_LENDING_PROGRAM, rawJson } from "./events.js";
 import { RateLimited } from "./budget.js";
 import { finishHistoryPass } from "./queue.js";
+import { walletToCost } from "./cost.js";
 import { Unlinked } from "../wallets/active.js";
 import { GiveWay, PledgeUnknown, readWallet, TransactionUnavailable, TurnOver } from "./reader.js";
 
@@ -738,6 +739,78 @@ describe("readWallet, taking turns", () => {
     const [done] = await s.db.select().from(historyJobs).where(eq(historyJobs.walletId, s.walletId));
     expect(done!.walks).toEqual({});
     expect(done!.cursors).toEqual({ [TSLA_ACCT]: "S5" });
+  });
+
+  it("ends a walk whose account was closed between turns, so the wallet can still be costed", async () => {
+    const s = await seed();
+    await s.db.insert(historyJobs).values({ walletId: s.walletId, userId: s.userId, status: "running" });
+    const deps = { db: s.db, history: history().history, listedMints: LISTED, laneBusy: quiet };
+    await expect(
+      readWallet({ ...deps, turnOver: endsAt(1) }, { walletId: s.walletId, address: ME, cursors: {} }),
+    ).rejects.toBeInstanceOf(TurnOver);
+    const [paused] = await s.db.select().from(historyJobs).where(eq(historyJobs.walletId, s.walletId));
+    expect(Object.keys(paused!.walks)).toEqual([TSLA_ACCT]);
+
+    // Sold to nothing and closed for its rent before the next turn: the node no longer lists it.
+    const gone = chain([], {});
+    const r = await readWallet(
+      { ...deps, history: gone.history },
+      { walletId: s.walletId, address: ME, cursors: paused!.cursors, walks: paused!.walks },
+    );
+    expect(r.ended).toEqual([TSLA_ACCT]);
+    expect(r.cursors).toEqual({ [TSLA_ACCT]: "S5" });
+    // Never reached an empty moment: what was held before the oldest read (7, before S5) is its opening.
+    expect(r.opening).toEqual({ [TSLA_ACCT]: { mint: TSLAX, raw: "7", at: expect.any(String) } });
+    expect(gone.asked).toEqual([]);
+
+    // The pass finishes as any does, and the wallet is now the cost pass's to cost, not stuck.
+    const now = new Date();
+    await finishHistoryPass(s.db, {
+      walletId: s.walletId,
+      cursors: r.cursors,
+      opening: r.opening,
+      ended: r.ended,
+      now,
+      nextRunAfter: new Date(now.getTime() + 300_000),
+    });
+    const [after] = await s.db.select().from(historyJobs).where(eq(historyJobs.walletId, s.walletId));
+    // Dropped with the opening it gave, in the one write.
+    expect(after!.walks).toEqual({});
+    expect(after!.opening).toEqual(r.opening);
+    expect(after!.status).toBe("read");
+    expect(await walletToCost(s.db)).toBe(s.walletId);
+  });
+
+  it("keeps a walk on a closed account when the pass that ended it stops part way, so its opening isn't lost", async () => {
+    const s = await seed();
+    await s.db.insert(historyJobs).values({ walletId: s.walletId, userId: s.userId, status: "running" });
+    const deps = { db: s.db, history: history().history, listedMints: LISTED, laneBusy: quiet };
+    await expect(
+      readWallet({ ...deps, turnOver: endsAt(1) }, { walletId: s.walletId, address: ME, cursors: {} }),
+    ).rejects.toBeInstanceOf(TurnOver);
+    const [paused] = await s.db.select().from(historyJobs).where(eq(historyJobs.walletId, s.walletId));
+
+    // The TSLAx account is gone; the next pass, reading USDC, is told to give way before it finishes.
+    let busy = false;
+    const next = chain([owned(USDC_ACCT, USDC, 5n)], { [USDC_ACCT]: [] });
+    await expect(
+      readWallet(
+        {
+          ...deps,
+          history: next.history,
+          laneBusy: () => {
+            const was = busy;
+            busy = true;
+            return was;
+          },
+        },
+        { walletId: s.walletId, address: ME, cursors: paused!.cursors, walks: paused!.walks },
+      ),
+    ).rejects.toBeInstanceOf(GiveWay);
+    const [kept] = await s.db.select().from(historyJobs).where(eq(historyJobs.walletId, s.walletId));
+    // Still there to end, with what it worked out, on a pass that finishes.
+    expect(kept!.walks).toEqual(paused!.walks);
+    expect(kept!.walks[TSLA_ACCT]).toMatchObject({ oldestRaw: "7", mint: TSLAX });
   });
 
   it("carries the pledge it worked back across turns, so it stops where the loan was empty too", async () => {

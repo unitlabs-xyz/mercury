@@ -5,6 +5,7 @@ import { Suspense, lazy, useEffect, useLayoutEffect, useRef } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigationType } from "react-router-dom";
 import { onWake, PAUSES_WHEN_IDLE } from "./api/idle";
 import { Login, RequireAuth } from "./auth/Login";
+import { forgetAccount, sessionEnded } from "./auth/sign-out";
 import { EASE } from "./motion/config";
 
 /**
@@ -67,17 +68,18 @@ const ScrollToTop = () => {
 };
 
 /**
- * Forgets the account when its owner signs out. The account reads are keyed by
- * what they are, not whose, so without this the next person to sign in on the
- * same browser is shown the last one's balance, holdings and deposit address
- * until their own reads come back.
+ * Forgets the account when its session ends, by the Sign out button or not
+ * (expired, or signed out in another tab). The account reads are keyed by what
+ * they are, not whose, so without this the next person to sign in on the same
+ * browser is shown the last one's balance, holdings and deposit address until
+ * their own reads come back; and the wallet chosen is forgotten with them.
  */
 const ForgetOnSignOut = () => {
   const { ready, authenticated } = usePrivy();
   const signedIn = useRef(false);
   useEffect(() => {
     if (!ready) return;
-    if (signedIn.current && !authenticated) queryClient.clear();
+    if (sessionEnded(signedIn.current, authenticated)) forgetAccount(queryClient);
     signedIn.current = authenticated;
   }, [ready, authenticated]);
   return null;

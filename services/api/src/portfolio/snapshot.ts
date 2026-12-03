@@ -6,7 +6,7 @@ import type { PriceBoard } from "@mercury/market";
 import type { Db } from "../db/client.js";
 import { portfolioSnapshots, users, wallets } from "../db/schema.js";
 import { hourOf } from "./history.js";
-import { followed } from "../wallets/active.js";
+import { followed, stillFollowed } from "../wallets/active.js";
 import { cashFrom, valuePortfolio, type ValuableHolding } from "./value.js";
 import type { BasketValueReader } from "./baskets.js";
 
@@ -106,25 +106,15 @@ export async function snapshotAllPortfolios(
           basketValue.totalUsd,
           earnUsd,
         );
-        await db
-          .insert(portfolioSnapshots)
-          .values({
-            userId: row.userId,
-            walletId: row.walletId,
-            capturedAt,
-            readAt: now,
-            totalUsd: toWire(value.totalUsd),
-            stocksUsd: toWire(value.stocksUsd),
-            cashUsd: toWire(value.cashUsd),
-            basketUsd: toWire(value.basketUsd),
-            debtUsd: toWire(value.debtUsd),
-            earnUsd: toWire(value.earnUsd),
-          })
-          // A deploy mid-hour re-reads the same hour. The later reading is the
-          // better one — it is closer to the top of the next hour — so it wins.
-          .onConflictDoUpdate({
-            target: [portfolioSnapshots.walletId, portfolioSnapshots.capturedAt],
-            set: {
+        // Unlinked since this pass read its list: its chart stays frozen where it was.
+        const kept = await db.transaction(async (tx) => {
+          if (!(await stillFollowed(tx, row.walletId))) return false;
+          await tx
+            .insert(portfolioSnapshots)
+            .values({
+              userId: row.userId,
+              walletId: row.walletId,
+              capturedAt,
               readAt: now,
               totalUsd: toWire(value.totalUsd),
               stocksUsd: toWire(value.stocksUsd),
@@ -132,9 +122,24 @@ export async function snapshotAllPortfolios(
               basketUsd: toWire(value.basketUsd),
               debtUsd: toWire(value.debtUsd),
               earnUsd: toWire(value.earnUsd),
-            },
-          });
-        written += 1;
+            })
+            // A deploy mid-hour re-reads the same hour. The later reading is the
+            // better one — it is closer to the top of the next hour — so it wins.
+            .onConflictDoUpdate({
+              target: [portfolioSnapshots.walletId, portfolioSnapshots.capturedAt],
+              set: {
+                readAt: now,
+                totalUsd: toWire(value.totalUsd),
+                stocksUsd: toWire(value.stocksUsd),
+                cashUsd: toWire(value.cashUsd),
+                basketUsd: toWire(value.basketUsd),
+                debtUsd: toWire(value.debtUsd),
+                earnUsd: toWire(value.earnUsd),
+              },
+            });
+          return true;
+        });
+        if (kept) written += 1;
       } catch (error: unknown) {
         failed += 1;
         missed.push(row.walletId);

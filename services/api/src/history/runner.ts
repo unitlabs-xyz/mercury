@@ -16,6 +16,7 @@ import {
 } from "./queue.js";
 import { GiveWay, PledgeUnknown, readWallet, TurnOver, type ReaderDeps } from "./reader.js";
 import { costWallet, walletToCost, type CostDeps } from "./cost.js";
+import { OwnWalletUncosted } from "./cost-price.js";
 import { readLoanHistory, type LoanHistoryDeps } from "./loan.js";
 import { settleLiquidations } from "../lending/liquidation-pnl.js";
 import { Unlinked } from "../wallets/active.js";
@@ -122,6 +123,7 @@ export const historyPass = (deps: HistoryRunDeps) => {
         walletId: job.walletId,
         cursors: r.cursors,
         opening: r.opening,
+        ended: r.ended,
         now: done,
         claimedAt: job.startedAt,
         // A Mercury wallet's Earn shares are rarely sent in by hand: a pass a day.
@@ -226,6 +228,12 @@ export const listedMints =
 
 /** Failures of the historical source in a row before a wallet is costed from Mercury's own prices instead. */
 export const PAST_GIVE_UP_AFTER = 3;
+/**
+ * How many times a costing waits for another of the person's wallets to be
+ * costed first: resting a minute and doubling, about an hour in all. Past it,
+ * shares from that wallet are priced as from outside.
+ */
+export const OWN_WAIT_GIVE_UP_AFTER = 6;
 /** The longest a wallet whose costing keeps failing rests before it is tried again. */
 const COST_REST_CAP_MS = 60 * 60_000;
 
@@ -240,31 +248,49 @@ const COST_REST_CAP_MS = 60 * 60_000;
  * restart starts the count again, which only means waiting a little longer.
  */
 export const costPass = (
-  deps: Omit<CostDeps, "skipPast"> & { readonly now?: () => number; readonly log: Log },
+  deps: Omit<CostDeps, "skipPast" | "waitForOwn"> & { readonly now?: () => number; readonly log: Log },
 ) => {
   const failing = new Map<string, { count: number; at: number }>();
+  /*
+   * Waits for another of the person's wallets to be costed first, counted
+   * apart from failures: waiting on a wallet is no reason to give up on the
+   * historical price source.
+   */
+  const waiting = new Map<string, { count: number; at: number }>();
+  const rests = (t: number, m: ReadonlyMap<string, { count: number; at: number }>) =>
+    [...m.entries()]
+      .filter(([, f]) => t - f.at < Math.min(60_000 * 2 ** (f.count - 1), COST_REST_CAP_MS))
+      .map(([id]) => id);
   return async (): Promise<string | null> => {
     const now = deps.now ?? Date.now;
     const t = now();
-    const resting = [...failing.entries()]
-      .filter(([, f]) => t - f.at < Math.min(60_000 * 2 ** (f.count - 1), COST_REST_CAP_MS))
-      .map(([id]) => id);
+    const resting = [...rests(t, failing), ...rests(t, waiting)];
     const walletId = await walletToCost(deps.db, resting);
     if (walletId === null) return null;
 
     const failures = failing.get(walletId)?.count ?? 0;
+    const waits = waiting.get(walletId)?.count ?? 0;
     try {
       const r = await costWallet(
-        { ...deps, skipPast: failures >= PAST_GIVE_UP_AFTER },
+        {
+          ...deps,
+          skipPast: failures >= PAST_GIVE_UP_AFTER,
+          waitForOwn: waits < OWN_WAIT_GIVE_UP_AFTER,
+        },
         walletId,
         new Date(t),
       );
       failing.delete(walletId);
+      waiting.delete(walletId);
       // With the wallet's lots in place, a liquidation read before them can say what it realised.
       if (r.ready) await settleLiquidations(deps.db, walletId);
       if (r.lots === 0 && r.dividends === 0 && !r.ready) return null;
       return `${r.ready ? "first costing" : "later costing"}: ${r.lots} lots, ${r.dividends} dividends from ${r.costed} movements`;
     } catch (error: unknown) {
+      if (error instanceof OwnWalletUncosted) {
+        waiting.set(walletId, { count: waits + 1, at: t });
+        return `waiting for another of the person's wallets to be costed (${waits + 1} of ${OWN_WAIT_GIVE_UP_AFTER})`;
+      }
       failing.set(walletId, { count: failures + 1, at: t });
       throw error;
     }

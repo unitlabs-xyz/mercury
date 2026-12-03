@@ -198,13 +198,20 @@ const fixed = (v: Decimal): string => v.toFixed(18);
  * (the position is scaled to the chain), and the reader writes the departure.
  */
 async function departuresAreTheReaders(db: Db, walletId: string): Promise<boolean> {
+  /*
+   * Costed once, the reader's for good: `costed_at`, not the job's status.
+   * Linking again sets the status back to queued while the gap is read, and
+   * the gap's sales are then written by the next costing, which is a later
+   * one. Read from the status, position-sync wrote them too, and every sale
+   * made while unlinked left the records twice.
+   */
   const [row] = await db
-    .select({ isPrimary: wallets.isPrimary, status: historyJobs.status })
+    .select({ isPrimary: wallets.isPrimary, costedAt: historyJobs.costedAt })
     .from(wallets)
     .leftJoin(historyJobs, eq(historyJobs.walletId, wallets.id))
     .where(eq(wallets.id, walletId))
     .limit(1);
-  return row !== undefined && !row.isPrimary && row.status === "done";
+  return row !== undefined && !row.isPrimary && row.costedAt !== null && row.costedAt !== undefined;
 }
 
 /** Writes what the plan decided. One transaction, so a half-written pass cannot exist. */

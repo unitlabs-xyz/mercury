@@ -39,7 +39,12 @@ const ata = async (mint: string, program: string) =>
   )[0];
 
 /** A node where the mints exist, each under its own program, and `held` token accounts already do. */
-const node = (held: readonly string[], status: "confirmed" | "failed" = "confirmed") => {
+const node = (
+  held: readonly string[],
+  status: "confirmed" | "failed" | "unseen" = "confirmed",
+  /** The chain's height as it is asked: past 100, the blockhash below has expired. */
+  heights: () => Promise<bigint> = async () => 50n,
+) => {
   const sent: string[] = [];
   const programOf: Record<string, string> = { [TSLAX]: TOKEN_2022, [USDC]: TOKEN };
   const rpc: AccountsRpc = {
@@ -50,10 +55,13 @@ const node = (held: readonly string[], status: "confirmed" | "failed" = "confirm
       lastValidBlockHeight: 100n,
     }),
     send: async (wire) => void sent.push(wire),
+    blockHeight: heights,
     status: async () =>
-      status === "confirmed"
-        ? { err: null, confirmationStatus: "confirmed" }
-        : { err: { InstructionError: [0, "Custom"] } },
+      status === "unseen"
+        ? null
+        : status === "confirmed"
+          ? { err: null, confirmationStatus: "confirmed" }
+          : { err: { InstructionError: [0, "Custom"] } },
   };
   return { rpc, sent };
 };
@@ -150,6 +158,46 @@ describe("openTokenAccounts", () => {
       () => undefined,
     );
     expect(ledger.all()).toEqual([]);
+  });
+});
+
+describe("openTokenAccounts, an opening not seen in time", () => {
+  const wait = { confirmMs: 30, pollMs: 5, expiryMs: 200 };
+
+  it("waits for its blockhash to expire, records nothing for one that never landed, and opens it again next time", async () => {
+    const ledger = memoryLedger();
+    // Unseen, and the chain moves past the blockhash's last valid height (100): it can never land now.
+    let height = 90n;
+    const dropped = node([], "unseen", async () => (height += 5n));
+    await expect(
+      openTokenAccounts({ rpc: dropped.rpc, signer, ledger, wait })(MERCURY, [TSLAX]),
+    ).rejects.toBeInstanceOf(AccountsNotOpened);
+    expect(ledger.all()).toEqual([]);
+    // Asked again, it is opened again, rather than skipped as opened and paid out into nothing.
+    const again = node([]);
+    expect(await openTokenAccounts({ rpc: again.rpc, signer, ledger, wait })(MERCURY, [TSLAX])).toBe(1);
+    expect(ledger.all()).toEqual([[MERCURY, TSLAX]]);
+  });
+
+  it("records one that lands late, before its blockhash expired, and goes on", async () => {
+    const ledger = memoryLedger();
+    let asked = 0;
+    const late = node([]);
+    // Unseen through the first wait, then confirmed while the blockhash is still good.
+    late.rpc.status = async () => (++asked > 8 ? { err: null, confirmationStatus: "confirmed" } : null);
+    expect(await openTokenAccounts({ rpc: late.rpc, signer, ledger, wait })(MERCURY, [TSLAX])).toBe(1);
+    expect(ledger.all()).toEqual([[MERCURY, TSLAX]]);
+  });
+
+  it("counts it as opened when the node can't say whether it landed, so the relayer pays once at most", async () => {
+    const ledger = memoryLedger();
+    const silent = node([], "unseen", async () => {
+      throw new Error("node down");
+    });
+    await expect(
+      openTokenAccounts({ rpc: silent.rpc, signer, ledger, wait })(MERCURY, [TSLAX]),
+    ).rejects.toBeInstanceOf(AccountsNotOpened);
+    expect(ledger.all()).toEqual([[MERCURY, TSLAX]]);
   });
 });
 

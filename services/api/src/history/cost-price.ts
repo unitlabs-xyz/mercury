@@ -1,7 +1,15 @@
 import { and, asc, desc, eq, inArray, lte } from "drizzle-orm";
 import { D, type Decimal, ZERO } from "@mercury/core";
 import type { Db } from "../db/client.js";
-import { instruments, multiplierEvents, priceBars, tokens, type HistoryEvent } from "../db/schema.js";
+import {
+  historyJobs,
+  instruments,
+  multiplierEvents,
+  priceBars,
+  tokens,
+  wallets,
+  type HistoryEvent,
+} from "../db/schema.js";
 import {
   dollarCost,
   multiplierAt,
@@ -115,6 +123,8 @@ export async function arrivalCost(
    */
   const from = e.sourceOwner === null ? undefined : own.get(e.sourceOwner);
   if (from !== undefined) {
+    // Read before that wallet's own past is costed, its lots are not all there yet: wait for them.
+    if (deps.waitForOwn === true && !(await costedAlready(deps.db, from))) throw new OwnWalletUncosted();
     const there = await heldBefore(deps.db, from, stock.tokenId, at);
     if (there.tokenQty > 0n && there.shares.gt(ZERO) && there.costUsd.gt(ZERO)) {
       return {
@@ -128,6 +138,34 @@ export async function arrivalCost(
   const price = await prices.share(stock, at);
   if (price === null) throw new Error(`no price answered for ${stock.ticker}`);
   return { unitCostUsd: price.price, referencePriceUsd: price.price, estimateSource: price.source };
+}
+
+/**
+ * Shares arrived from another of the person's wallets whose past is not costed
+ * yet. The costing waits and is tried again, as it does for a price source
+ * that fails, rather than price them from outside for good.
+ */
+export class OwnWalletUncosted extends Error {
+  constructor() {
+    super("shares came from another of the person's wallets, not costed yet");
+    this.name = "OwnWalletUncosted";
+  }
+}
+
+/**
+ * Whether a wallet's lots are complete: the Mercury wallet's always are, a
+ * linked wallet's once its past is costed. An unlinked one won't be costed,
+ * so it is waited for no longer: what it holds is all there will be.
+ */
+async function costedAlready(db: CostDeps["db"], walletId: string): Promise<boolean> {
+  const [row] = await db
+    .select({ isPrimary: wallets.isPrimary, unlinkedAt: wallets.unlinkedAt, costedAt: historyJobs.costedAt })
+    .from(wallets)
+    .leftJoin(historyJobs, eq(historyJobs.walletId, wallets.id))
+    .where(eq(wallets.id, walletId))
+    .limit(1);
+  if (row === undefined) return true;
+  return row.isPrimary || row.unlinkedAt !== null || (row.costedAt ?? null) !== null;
 }
 
 /** What a stock's share cost at a moment, and which rule said so. */

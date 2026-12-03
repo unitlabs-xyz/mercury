@@ -57,6 +57,8 @@ export interface Walk {
   readonly oldestAt: string | null;
   /** Transactions read into events so far, for a cap. */
   readonly count: number;
+  /** The account's mint, so a walk whose account is gone can still say what it held. Absent on walks kept before it was. */
+  readonly mint?: string;
 }
 
 /** The jobs' own lane was refused mid-pass: the reader stops and gives way, and the pass is tried again later. */
@@ -105,6 +107,12 @@ export interface ReaderDeps {
 export interface ReadResult {
   /** The newest signature seen on each account read this pass. */
   readonly cursors: Record<string, string>;
+  /**
+   * Walks left on accounts that are gone, ended this pass: dropped when the
+   * pass is finished, in the same write as their cursors and openings, so a
+   * pass that stops part way loses neither.
+   */
+  readonly ended: readonly string[];
   readonly accounts: number;
   readonly transactions: number;
   readonly events: number;
@@ -205,6 +213,35 @@ export async function readWallet(
   let handled = 0;
   const turnIsOver = async () => handled > 0 && (await deps.turnOver?.()) === true;
 
+  /*
+   * A walk left part way on an account that is no longer there: emptied and
+   * closed for its rent, or its mint no longer listed. Nothing can carry it
+   * on, and the cost pass waits for every walk to finish, so kept it would
+   * leave the wallet "Calculating…" for good. It ends where it got to: a
+   * first read that never reached an empty moment says what was held at the
+   * oldest point reached, as a walk stopped short does.
+   */
+  const ended: string[] = [];
+  for (const [gone, walk] of Object.entries(job.walks ?? {})) {
+    if (accounts.some((a) => a.address === gone)) continue;
+    const heldThen = walk.oldestRaw;
+    if (job.cursors[gone] === undefined && heldThen !== null && BigInt(heldThen) > 0n) {
+      // Kept on the walk; a walk kept before that was finds it in the events it wrote.
+      const mint =
+        walk.mint ??
+        (
+          await db
+            .select({ mint: historyEvents.mint })
+            .from(historyEvents)
+            .where(and(eq(historyEvents.walletId, job.walletId), eq(historyEvents.account, gone)))
+            .limit(1)
+        )[0]?.mint;
+      if (mint != null) opening[gone] = { mint, raw: heldThen, at: walk.oldestAt };
+    }
+    cursors[gone] = walk.newest;
+    ended.push(gone);
+  }
+
   for (const account of accounts) {
     if (deps.laneBusy()) throw new GiveWay();
     const cursor = job.cursors[account.address];
@@ -268,6 +305,7 @@ export async function readWallet(
         oldestRaw: oldest === undefined ? null : oldest.raw.toString(),
         oldestAt: oldest?.at == null ? null : new Date(oldest.at * 1000).toISOString(),
         count: earlier + read.length,
+        mint: account.mint,
       };
       await db.transaction(async (tx) => {
         if (!(await stillFollowed(tx, job.walletId))) throw new Unlinked();
@@ -414,7 +452,7 @@ export async function readWallet(
     }
   }
 
-  return { cursors, accounts: accounts.length, transactions, events, capped, opening };
+  return { cursors, ended, accounts: accounts.length, transactions, events, capped, opening };
 }
 
 /**

@@ -293,4 +293,31 @@ describe("snapshotAllPortfolios, linked wallets", () => {
     expect(byWallet.get(walletIds[0]!)).toBe("100.000000000000000000");
     expect(byWallet.get(linked!.id)).toBe("300.000000000000000000");
   });
+
+  it("writes no reading for a wallet unlinked while its reading was being taken", async () => {
+    const { db, ids } = await seed(1);
+    const [linked] = await db
+      .insert(wallets)
+      .values({ userId: ids[0]!, address: "Phantom1", kind: "external", isPrimary: false })
+      .returning();
+
+    const summary = await snapshotAllPortfolios(
+      db,
+      deps({
+        walletHoldings: async (_userId, walletId) => {
+          if (walletId === linked!.id)
+            await db.update(wallets).set({ unlinkedAt: at }).where(eq(wallets.id, walletId));
+          return [{ shares: D("1"), wrappers: [{ mint: MINT }] }];
+        },
+      }),
+      at,
+    );
+
+    expect(summary).toMatchObject({ wallets: 2, written: 1, failed: 0 });
+    const rows = await db
+      .select()
+      .from(portfolioSnapshots)
+      .where(eq(portfolioSnapshots.walletId, linked!.id));
+    expect(rows).toEqual([]);
+  });
 });

@@ -48,6 +48,16 @@ const SOLANA_USDC = `${SOLANA_ASSET}${USDC_MINT}`;
 const SIGNATURE = /^[1-9A-HJ-NP-Za-km-z]{80,90}$/;
 const addressOf = (accountId: string) => accountId.slice(accountId.lastIndexOf(":") + 1);
 
+/** A prepared move's authorization, kept to check what comes back to submit. */
+interface HeldAuthorization {
+  readonly owner: string;
+  /** What the owner was asked to sign. */
+  readonly text: string;
+  /** The exit terms that text describes. */
+  readonly message: BasketExitMessage;
+  readonly expiresAt: number;
+}
+
 /** Compare settled owner deltas, never a browser-reported amount or wallet-watcher label. */
 export function verifiedBasketFunding(
   tx: TransactionDetail,
@@ -447,6 +457,8 @@ export class BasketService {
         this.rememberAuthorization(message.nonce, {
           owner: addressOf(ownerAccountId),
           text: prepared.authorization.text,
+          // The terms the text describes: what comes back to submit must be these, not ones the caller wrote.
+          message: structuredClone(message),
           expiresAt: message.expiresAt * 1000,
         });
       }
@@ -464,6 +476,12 @@ export class BasketService {
     }
   }
 
+  /**
+   * Submits a signed exit. One at a time for each basket: whether another exit
+   * is settling is read, then the new one is attached once Glider takes it,
+   * and two submits interleaving there would both pass the check and split the
+   * same funding twice. The API is one process, so holding the basket in memory is enough.
+   */
   async submitExit(
     slug: string,
     userId: string,
@@ -474,6 +492,46 @@ export class BasketService {
     submission: BasketExitSubmission = mode === "in_kind" ? "withdraw" : "liquidate_all",
     /** Where it pays out: the owner, or the person's Mercury wallet for a move. */
     recipientAccountId: string = ownerAccountId,
+  ) {
+    const key = `${slug}:${ownerAccountId}`;
+    const before = this.exitsInFlight.get(key) ?? Promise.resolve();
+    const run = before
+      .catch(() => undefined)
+      .then(() =>
+        this.submitExitNow(
+          slug,
+          userId,
+          ownerAccountId,
+          mode,
+          message,
+          signature,
+          submission,
+          recipientAccountId,
+        ),
+      );
+    const settled = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.exitsInFlight.set(key, settled);
+    void settled.then(() => {
+      if (this.exitsInFlight.get(key) === settled) this.exitsInFlight.delete(key);
+    });
+    return run;
+  }
+
+  /** Each basket's exit being submitted now, by slug and owner. See `submitExit`. */
+  private readonly exitsInFlight = new Map<string, Promise<void>>();
+
+  private async submitExitNow(
+    slug: string,
+    userId: string,
+    ownerAccountId: string,
+    mode: BasketExitMode,
+    message: BasketExitMessage,
+    signature: string,
+    submission: BasketExitSubmission,
+    recipientAccountId: string,
   ) {
     const { template, provider, portfolio, smartAccount } = await this.exitPortfolio(slug, ownerAccountId);
     if (
@@ -613,9 +671,9 @@ export class BasketService {
   }
 
   /** What each prepared move asked its owner to sign, by nonce, until it expires. */
-  private readonly authorizations = new Map<string, { owner: string; text: string; expiresAt: number }>();
+  private readonly authorizations = new Map<string, HeldAuthorization>();
 
-  private rememberAuthorization(nonce: string, entry: { owner: string; text: string; expiresAt: number }) {
+  private rememberAuthorization(nonce: string, entry: HeldAuthorization) {
     const now = Date.now();
     for (const [key, held] of this.authorizations) if (held.expiresAt <= now) this.authorizations.delete(key);
     this.authorizations.set(nonce, entry);
@@ -658,6 +716,21 @@ export class BasketService {
       !(await verifyWalletSignature(asked.owner, asked.text, signature))
     )
       throw new BasketEnrollmentError("invalid_exit", 400, "The signature does not match this wallet.");
+    /*
+     * The signature proves the owner signed the kept text, and nothing about
+     * the message sent beside it. The accounts opened come from that message,
+     * so it must be the one the text describes: otherwise any assets could be
+     * named, and the relayer would open (and pay rent on) an account for each,
+     * to be closed with the Mercury wallet's exportable key and the rent kept.
+     * The prepared message names only assets checked against the basket's own
+     * balances at preparation, so matching it bounds the mints to what it holds.
+     */
+    if (!isDeepStrictEqual(asked.message, message))
+      throw new BasketEnrollmentError(
+        "invalid_exit",
+        400,
+        "These exit terms are not the ones prepared. Review the move again.",
+      );
     try {
       await this.deps.openRecipientAccounts(addressOf(recipientAccountId), mints);
     } catch {

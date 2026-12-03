@@ -101,6 +101,39 @@ describe("confirmOrder", () => {
     expect(r.kind).toBe("settled");
   });
 
+  describe("a sell", () => {
+    /** Sold 1 NVDAx for $100: `feeRaw` micro-USDC to the relayer, `awayRaw` sent off elsewhere. */
+    const sellPaying = (feeRaw: bigint, awayRaw = 0n): TransactionDetail => ({
+      ...buyPaying(0n),
+      preTokens: [
+        bal(USDC_MINT, WALLET, 0n, 6),
+        bal(USDC_MINT, RELAYER, 1_000_000n, 6),
+        bal(NVDAX, WALLET, 100_000_000n, 8),
+      ],
+      postTokens: [
+        bal(USDC_MINT, WALLET, 100_000_000n - feeRaw - awayRaw, 6),
+        bal(USDC_MINT, RELAYER, 1_000_000n + feeRaw, 6),
+        bal(USDC_MINT, "Elsewhere111111111111111111111111111111111", awayRaw, 6),
+        bal(NVDAX, WALLET, 0n, 8),
+      ],
+    });
+    // The lowest fee of the builds handed out: $0.50, on a quote of $100.
+    const sell: StoredOrder = {
+      ...order("0.5"),
+      decision: { kind: "execute", side: "sell", ticker: "NVDA", amount: "1", best: { mint: NVDAX } },
+    };
+
+    it("settles a fill that paid the fee kept on the order", async () => {
+      expect((await confirmOrder(deps(sellPaying(500_000n)), sell, input)).kind).toBe("settled");
+    });
+
+    it("refuses a sell that sent its proceeds elsewhere and cut the fee to match", async () => {
+      // $99 sent away, a cent to Mercury: what it sold for in the wallet looks tiny, and the fee is still owed.
+      const r = await confirmOrder(deps(sellPaying(10_000n, 99_000_000n)), sell, input);
+      expect(r).toMatchObject({ kind: "refused", code: "validation_failed" });
+    });
+  });
+
   it("says pending while the node cannot return the transaction yet", async () => {
     expect(await confirmOrder(deps(null), order("0.23"), input)).toEqual({ kind: "pending" });
   });

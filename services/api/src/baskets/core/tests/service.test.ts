@@ -764,20 +764,28 @@ describe("moving a linked wallet's basket into the Mercury wallet", () => {
     settling = false,
     openRecipientAccounts?: (owner: string, mints: readonly string[]) => Promise<number>,
     who: string = owner,
+    /** Whether an exit counts as settling once Glider took it, as the real store has it. */
+    settlesOnceAttached = false,
+    /** How many submissions Glider refuses before it takes one. */
+    gliderFailsFirst = 0,
   ) => {
     let submitted = 0;
+    let refused = 0;
+    let attached = 0;
     let saved: Parameters<BasketStore["saveExitIntent"]>[0] | undefined;
     let preparedFor = "";
     const signed = message(mercury);
     const service = new BasketService({
       store: {
         ...store(basket),
-        exitSettling: async () => settling,
+        exitSettling: async () => settling || (settlesOnceAttached && attached > 0),
         saveExitIntent: async (action) => {
           saved = action;
           return { id: "intent-1", ...action, operationId: null, submittedAt: null, createdAt: new Date() };
         },
-        attachExitOperation: async () => undefined,
+        attachExitOperation: async () => {
+          attached += 1;
+        },
       },
       provider: provider({
         portfolios: async () => [
@@ -833,7 +841,13 @@ describe("moving a linked wallet's basket into the Mercury wallet", () => {
           };
         },
         submitExit: async () => {
+          if (refused < gliderFailsFirst) {
+            refused += 1;
+            throw new Error("glider down");
+          }
           submitted += 1;
+          // Glider takes a moment, which is where two submits would interleave.
+          await new Promise((r) => setTimeout(r, 5));
           return { operationId: "op-move", submittedAt: new Date().toISOString() };
         },
       }),
@@ -970,6 +984,88 @@ describe("moving a linked wallet's basket into the Mercury wallet", () => {
       m.service.submitExit("nvidia", "user-1", who, "in_kind", m.signed, signature, "withdraw", mercury),
     ).rejects.toMatchObject({ code: "authorization_expired" });
     expect(opened).toBe(false);
+  });
+
+  it("opens nothing for exit terms other than the ones prepared, though the signature over the prepared text checks", async () => {
+    let opened: readonly string[] | undefined;
+    const m = await signedMove(async (_o, mints) => {
+      opened = mints;
+      return mints.length;
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    // Any mints at all, named beside a real signature: the relayer would pay rent on an account for each.
+    const tampered = {
+      ...m.signed,
+      assets: Array.from({ length: 10 }, (_, i) => ({ assetId: asset(`Junk${i}Mint`), amountRaw: "1" })),
+    };
+    await expect(
+      m.service.submitExit("nvidia", "user-1", m.who, "in_kind", tampered, signature, "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "invalid_exit", status: 400 });
+    expect(opened).toBeUndefined();
+    expect(m.submitted()).toBe(0);
+    expect(m.saved()).toBeUndefined();
+  });
+
+  it("lets only one of two exits from the same basket through when both are submitted at once", async () => {
+    const m = moving(undefined, false, undefined, owner, true);
+    const second = { ...message(mercury), nonce: `0x${"c".repeat(64)}` };
+    const results = await Promise.allSettled([
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", m.signed, "sig", "withdraw", mercury),
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", second, "sig", "withdraw", mercury),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+    expect((results[1] as PromiseRejectedResult).reason).toMatchObject({ code: "exit_settling" });
+    expect(m.submitted()).toBe(1);
+  });
+
+  it("lets the next exit through when the one before it failed, so one failure holds nothing up", async () => {
+    const m = moving(undefined, false, undefined, owner, true, 1);
+    const second = { ...message(mercury), nonce: `0x${"d".repeat(64)}` };
+    const results = await Promise.allSettled([
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", m.signed, "sig", "withdraw", mercury),
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", second, "sig", "withdraw", mercury),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled"]);
+    expect(m.submitted()).toBe(1);
+  });
+
+  it("opens nothing for a move whose terms were changed after they were prepared, not only its assets", async () => {
+    let opened = false;
+    const m = await signedMove(async () => {
+      opened = true;
+      return 1;
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    // Same nonce, assets and signature, a later expiry: not the terms the owner was shown.
+    const changed = { ...m.signed, expiresAt: m.signed.expiresAt + 3_600 };
+    await expect(
+      m.service.submitExit("nvidia", "user-1", m.who, "in_kind", changed, signature, "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "invalid_exit" });
+    expect(opened).toBe(false);
+    expect(m.submitted()).toBe(0);
+  });
+
+  it("still sends a move whose terms are exactly the ones prepared, after a round trip through the browser", async () => {
+    const opened: (readonly string[])[] = [];
+    const m = await signedMove(async (_o, mints) => {
+      opened.push(mints);
+      return mints.length;
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    // What the web sends back is the prepared message as JSON: a copy, not the same object.
+    const roundTripped = JSON.parse(JSON.stringify(m.prepared.message)) as typeof m.signed;
+    await m.service.submitExit(
+      "nvidia",
+      "user-1",
+      m.who,
+      "in_kind",
+      roundTripped,
+      signature,
+      "withdraw",
+      mercury,
+    );
+    expect(opened).toEqual([[TSLAX]]);
+    expect(m.submitted()).toBe(1);
   });
 
   it("sends nothing to Glider when the accounts could not be opened", async () => {

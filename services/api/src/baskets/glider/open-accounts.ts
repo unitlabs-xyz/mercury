@@ -30,6 +30,8 @@ export interface AccountsRpc {
   send(wire: string): Promise<void>;
   /** "confirmed", "failed", or null while not yet seen. */
   status(signature: string): Promise<SignatureState>;
+  /** The chain's block height now: past a blockhash's last valid height, a transaction on it can no longer land. */
+  blockHeight(): Promise<bigint>;
 }
 
 export const solanaAccountsRpc = (rpcUrl: string): AccountsRpc => {
@@ -53,7 +55,13 @@ export const solanaAccountsRpc = (rpcUrl: string): AccountsRpc => {
         .send();
     },
     async status(signature) {
-      return (await rpc.getSignatureStatuses([signature as Signature]).send()).value[0] ?? null;
+      return (
+        (await rpc.getSignatureStatuses([signature as Signature], { searchTransactionHistory: true }).send())
+          .value[0] ?? null
+      );
+    },
+    async blockHeight() {
+      return await rpc.getBlockHeight({ commitment: "confirmed" }).send();
     },
   };
 };
@@ -98,6 +106,40 @@ export class AccountsNotOpened extends Error {
 /** How long the opening is waited for, asked about every second: accounts open in a block or two. */
 const CONFIRM_MS = 30_000;
 const POLL_MS = 1_000;
+/** How long to wait for a blockhash to expire before giving up on knowing: it lasts about a minute and a half. */
+const EXPIRY_MS = 120_000;
+
+/**
+ * Waits until a transaction can no longer land (its blockhash's last valid
+ * height has passed), then says what became of it. "unknown" when the node
+ * could not be read, or the wait ran out first.
+ */
+async function untilExpired(
+  deps: {
+    readonly rpc: AccountsRpc;
+    readonly wait?: { readonly confirmMs: number; readonly pollMs: number; readonly expiryMs?: number };
+  },
+  signature: string,
+  lastValidBlockHeight: bigint,
+): Promise<"landed" | "failed" | "dropped" | "unknown"> {
+  const pollMs = deps.wait?.pollMs ?? POLL_MS;
+  const deadline = Date.now() + (deps.wait?.expiryMs ?? EXPIRY_MS);
+  for (;;) {
+    try {
+      // Height first: a status read after it then covers everything that could have landed by then.
+      const height = await deps.rpc.blockHeight();
+      const state = await deps.rpc.status(signature);
+      if (state?.err) return "failed";
+      if (state?.confirmationStatus === "confirmed" || state?.confirmationStatus === "finalized")
+        return "landed";
+      if (height > lastValidBlockHeight) return "dropped";
+    } catch {
+      // The node didn't answer this time; asked again until the deadline.
+    }
+    if (Date.now() >= deadline) return "unknown";
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
 
 /**
  * Opens the token accounts the Mercury wallet lacks for `mints`, paid by the
@@ -120,7 +162,13 @@ const POLL_MS = 1_000;
  * for at most ten accounts, which is as many assets as an exit can name.
  */
 export const openTokenAccounts =
-  (deps: { readonly rpc: AccountsRpc; readonly signer: RelaySigner; readonly ledger: SponsoredAccounts }) =>
+  (deps: {
+    readonly rpc: AccountsRpc;
+    readonly signer: RelaySigner;
+    readonly ledger: SponsoredAccounts;
+    /** How long to wait for the opening to land, and how often to ask. For tests. */
+    readonly wait?: { readonly confirmMs: number; readonly pollMs: number; readonly expiryMs?: number };
+  }) =>
   async (owner: string, mints: readonly string[]): Promise<number> => {
     const unique = [...new Set(mints)];
     if (unique.length === 0) return 0;
@@ -179,16 +227,30 @@ export const openTokenAccounts =
     } catch (error: unknown) {
       throw new AccountsNotOpened(error instanceof Error ? error.message : String(error));
     }
+    const opened = missing.map((m) => String(m.mint));
     const landed = await awaitLanding((sig) => deps.rpc.status(sig), signature, {
-      timeoutMs: CONFIRM_MS,
-      firstMs: POLL_MS,
-      everyMs: POLL_MS,
+      timeoutMs: deps.wait?.confirmMs ?? CONFIRM_MS,
+      firstMs: deps.wait?.pollMs ?? POLL_MS,
+      everyMs: deps.wait?.pollMs ?? POLL_MS,
     });
     if (landed.kind === "failed") throw new AccountsNotOpened(`the transaction failed: ${landed.error}`);
-    if (landed.kind === "pending") throw new AccountsNotOpened("not confirmed in time");
-    await deps.ledger.record(
-      owner,
-      missing.map((m) => String(m.mint)),
-    );
+    if (landed.kind === "pending") {
+      /*
+       * Not seen yet is not "never": until its blockhash expires it can still
+       * land, on the relayer's SOL. So wait until it can't, and the answer is
+       * final: landed, or never will. Only landed is recorded, so an opening
+       * that was dropped is made again next time rather than skipped, and the
+       * payout never goes ahead into an account that isn't there.
+       */
+      const settled = await untilExpired(deps, signature, lastValidBlockHeight);
+      if (settled === "failed") throw new AccountsNotOpened("the transaction failed on chain");
+      if (settled === "dropped") throw new AccountsNotOpened("the transaction expired without landing");
+      if (settled === "unknown") {
+        // The node couldn't say: it may yet have landed. Counted as opened, so the relayer pays once at most.
+        await deps.ledger.record(owner, opened);
+        throw new AccountsNotOpened("could not tell whether the transaction landed");
+      }
+    }
+    await deps.ledger.record(owner, opened);
     return missing.length;
   };

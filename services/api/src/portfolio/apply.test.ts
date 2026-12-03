@@ -12,7 +12,7 @@ import type { Reconciliation } from "./reconcile.js";
  * order, and its departures are the ones that count.
  */
 describe("applyReconciliation, a balance below the records", () => {
-  const seed = async (status: "read" | "done" | null) => {
+  const seed = async (status: "queued" | "read" | "done" | null, costed = status === "done") => {
     const db = await testDb();
     const [user] = await db.insert(users).values({ privyUserId: "did:privy:apply" }).returning();
     const userId = user!.id;
@@ -21,7 +21,10 @@ describe("applyReconciliation, a balance below the records", () => {
       .insert(wallets)
       .values({ userId, address: "Phantom1", kind: "external", isPrimary: false, linkedAt: new Date() })
       .returning();
-    if (status !== null) await db.insert(historyJobs).values({ walletId: w!.id, userId, status });
+    if (status !== null)
+      await db
+        .insert(historyJobs)
+        .values({ walletId: w!.id, userId, status, ...(costed ? { costedAt: new Date() } : {}) });
     const [i] = await db.insert(instruments).values({ ticker: "TSLA", name: "Tesla" }).returning();
     const [t] = await db
       .insert(tokens)
@@ -50,6 +53,13 @@ describe("applyReconciliation, a balance below the records", () => {
 
   it("leaves a costed linked wallet's departures to the history reader", async () => {
     const s = await seed("done");
+    await applyReconciliation(s.db, { userId: s.userId, walletId: s.linked }, s.plan);
+    expect(await s.gone(s.linked)).toBe(0);
+  });
+
+  it("leaves them to the reader while a costed wallet linked again has its gap read", async () => {
+    // Linking again queues the job afresh but keeps `costed_at`: the gap's sales are the next costing's.
+    const s = await seed("queued", true);
     await applyReconciliation(s.db, { userId: s.userId, walletId: s.linked }, s.plan);
     expect(await s.gone(s.linked)).toBe(0);
   });

@@ -46,6 +46,14 @@ export interface CostDeps {
    */
   readonly skipPast?: boolean;
   /**
+   * Wait for another of the person's linked wallets to be costed before
+   * pricing shares sent from it, so they keep the cost they had there whichever
+   * wallet's past is read first. Unset once the costing has waited long
+   * enough: two wallets that sent a stock to each other would otherwise each
+   * wait for the other for ever, and those arrivals are then priced from outside.
+   */
+  readonly waitForOwn?: boolean;
+  /**
    * Earn's vaults, by their share token's mint. With them, a linked wallet's
    * moves into and out of Earn are read from its share tokens into the Earn
    * ledger, so "earned so far" covers the time before linking. Absent, those
@@ -391,8 +399,13 @@ async function priceDividends(prices: ReturnType<typeof pricer>, dividends: Stoc
     amountUsd: Decimal | null;
   }[] = [];
   for (const d of dividends) {
-    // A split earned nothing: no price asked, no amount.
-    const price = d.split === true ? null : await prices.share(d.stock, d.at).catch(() => null);
+    /*
+     * A split earned nothing: no price asked, no amount. A price source that
+     * fails throws, and the wallet waits for it as it does for an arrival's
+     * price: swallowed, the dividend was written with no amount for good, and
+     * its income never counted. Only no price at all, past every fallback, leaves it without one.
+     */
+    const price = d.split === true ? null : await prices.share(d.stock, d.at);
     dividendRows.push({ ...d, amountUsd: price === null ? null : d.shares.mul(price.price) });
   }
 

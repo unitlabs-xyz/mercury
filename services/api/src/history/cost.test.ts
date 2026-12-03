@@ -21,7 +21,10 @@ import {
   users,
   wallets,
 } from "../db/schema.js";
+import { OwnWalletUncosted } from "./cost-price.js";
 import { costWallet, walletToCost } from "./cost.js";
+import { queueHistory } from "./queue.js";
+import { applyReconciliation } from "../portfolio/apply.js";
 import { rawJson } from "./events.js";
 import { pgEarnLedger } from "../earn/store.js";
 import { SOL_MINT } from "./events.js";
@@ -267,6 +270,91 @@ describe("costWallet, a first costing", () => {
     expect(D(moved!.unitCostUsd).toString()).toBe("150");
   });
 
+  it("waits for another linked wallet's past to be costed before pricing shares sent from it", async () => {
+    const s = await seed();
+    const OTHER = "OtherPhantom1111111111111111111111111111111";
+    const [other] = await s.db
+      .insert(wallets)
+      .values({ userId: s.userId, address: OTHER, kind: "external", isPrimary: false, linkedAt: LINKED })
+      .returning();
+    await s.db.insert(historyJobs).values({ walletId: other!.id, userId: s.userId, status: "read" });
+    await s.found({ kind: "in", amount: tokensOf(1), at: day(4), sourceOwner: OTHER });
+
+    // Its lots aren't written yet: priced now, the move would be an estimate for good.
+    await expect(
+      costWallet({ ...deps(s.db, pastOf({ TSLA: 999 }).past), waitForOwn: true }, s.walletId, NOW),
+    ).rejects.toBeInstanceOf(OwnWalletUncosted);
+    expect(await s.chainLots()).toEqual([]);
+
+    // Costed there since, exact at $180 on day 2: the move carries that.
+    await s.db.insert(lots).values({
+      userId: s.userId,
+      walletId: other!.id,
+      tokenId: s.tokenId,
+      instrumentId: s.instrumentId,
+      tokenQty: tokensOf(1),
+      shares: "1",
+      unitCostUsd: "180",
+      acquiredAt: day(2),
+      source: "chain",
+      isEstimated: false,
+    });
+    await s.db
+      .update(historyJobs)
+      .set({ status: "done", costedAt: day(5) })
+      .where(eq(historyJobs.walletId, other!.id));
+    await costWallet({ ...deps(s.db, pastOf({ TSLA: 999 }).past), waitForOwn: true }, s.walletId, NOW);
+    const [moved] = await s.chainLots();
+    expect(D(moved!.unitCostUsd).toString()).toBe("180");
+    expect(moved).toMatchObject({ estimateSource: null, isEstimated: false });
+  });
+
+  it("never waits on the Mercury wallet, whose records are always whole, or on a wallet since unlinked", async () => {
+    for (const sender of ["mercury", "unlinked"] as const) {
+      const s = await seed();
+      const OTHER = "OtherPhantom1111111111111111111111111111111";
+      if (sender === "unlinked") {
+        const [other] = await s.db
+          .insert(wallets)
+          .values({
+            userId: s.userId,
+            address: OTHER,
+            kind: "external",
+            isPrimary: false,
+            linkedAt: LINKED,
+            unlinkedAt: NOW,
+          })
+          .returning();
+        await s.db.insert(historyJobs).values({ walletId: other!.id, userId: s.userId, status: "read" });
+      }
+      await s.found({
+        kind: "in",
+        amount: tokensOf(1),
+        at: day(4),
+        sourceOwner: sender === "mercury" ? MAIN : OTHER,
+      });
+      // Nothing held there for it: priced from outside, at once, without waiting.
+      await costWallet({ ...deps(s.db, pastOf({ TSLA: 240 }).past), waitForOwn: true }, s.walletId, NOW);
+      const [moved] = await s.chainLots();
+      expect(D(moved!.unitCostUsd).toString()).toBe("240");
+    }
+  });
+
+  it("prices shares from an uncosted own wallet as from outside once it has waited long enough", async () => {
+    const s = await seed();
+    const OTHER = "OtherPhantom1111111111111111111111111111111";
+    const [other] = await s.db
+      .insert(wallets)
+      .values({ userId: s.userId, address: OTHER, kind: "external", isPrimary: false, linkedAt: LINKED })
+      .returning();
+    await s.db.insert(historyJobs).values({ walletId: other!.id, userId: s.userId, status: "read" });
+    await s.found({ kind: "in", amount: tokensOf(1), at: day(4), sourceOwner: OTHER });
+    await costWallet({ ...deps(s.db, pastOf({ TSLA: 240 }).past), waitForOwn: false }, s.walletId, NOW);
+    const [moved] = await s.chainLots();
+    expect(D(moved!.unitCostUsd).toString()).toBe("240");
+    expect(moved).toMatchObject({ estimateSource: "market_price", isEstimated: true });
+  });
+
   it("prices shares paid for with another stock Mercury lists at what that stock was worth then", async () => {
     const s = await seed();
     const NVDAX = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh";
@@ -396,6 +484,36 @@ describe("costWallet, a first costing", () => {
     expect(row).toMatchObject({ kind: "dividend", occurredAt: day(10), title: "TSLA dividend" });
     expect(D(row!.amountUsd!).toString()).toBe("110");
     expect(await s.db.select().from(notifications)).toEqual([]);
+  });
+
+  it("waits for a failing price source rather than write a dividend with no amount for good", async () => {
+    const s = await seed();
+    await s.found({
+      kind: "in",
+      amount: tokensOf(100),
+      at: day(1),
+      counterMint: USDC,
+      counterAmount: 10_000_000_000n,
+    });
+    await s.db.insert(multiplierEvents).values({
+      tokenId: s.tokenId,
+      oldMultiplier: "1",
+      newMultiplier: "1.01",
+      observedAt: day(10),
+      kind: "dividend",
+    });
+    await s.db.update(tokens).set({ multiplier: "1.01" }).where(eq(tokens.id, s.tokenId));
+    // The arrival is exact, so only the dividend asks: on its day the source fails.
+    const failing = pastOf({ [`TSLA@${day(10).toISOString()}`]: "fail", TSLA: 110 }).past;
+
+    await expect(costWallet(deps(s.db, failing), s.walletId, NOW)).rejects.toThrow("503");
+    expect(await s.db.select().from(activities).where(eq(activities.walletId, s.walletId))).toEqual([]);
+    expect((await s.job()).costedAt).toBeNull();
+
+    // Answering again: the dividend is written with what it was worth.
+    await costWallet(deps(s.db, pastOf({ TSLA: 110 }).past), s.walletId, NOW);
+    const [row] = await s.db.select().from(activities).where(eq(activities.walletId, s.walletId));
+    expect(D(row!.amountUsd!).toString()).toBe("110");
   });
 
   it("writes a split found in history as a split: its shares at no cost, no amount, never income", async () => {
@@ -640,6 +758,48 @@ describe("costWallet, a later costing", () => {
       expect(await held(s)).toEqual([tokensOf(10), "2000"]);
       // The sale made $500 on shares that cost $1,000.
       expect(await realised(s)).toEqual(["500"]);
+    });
+
+    it("takes a sale made while the wallet was unlinked out once, after it is linked again", async () => {
+      const s = await holding();
+      // Linked again: the job is queued afresh to read the gap, and keeps when it was first costed.
+      await queueHistory(s.db, { walletId: s.walletId, userId: s.userId, now: NOW });
+      expect((await s.job()).status).toBe("queued");
+      // Meanwhile position-sync sees 5 of the 10 gone, sold in the gap.
+      await applyReconciliation(
+        s.db,
+        { userId: s.userId, walletId: s.walletId },
+        {
+          lots: [],
+          activity: [],
+          retracted: [],
+          positions: [],
+          disposals: [
+            {
+              tokenId: s.tokenId,
+              instrumentId: s.instrumentId,
+              tokenQty: tokensOf(5),
+              shares: D(5),
+              kind: "transfer_out",
+              occurredAt: NOW,
+            },
+          ],
+        },
+      );
+      // The reader reads the gap: the 5 were sold for $600.
+      await s.found({
+        kind: "out",
+        amount: tokensOf(5),
+        at: day(5),
+        counterMint: USDC,
+        counterAmount: 600_000_000n,
+      });
+      await s.db.update(historyJobs).set({ status: "read" }).where(eq(historyJobs.walletId, s.walletId));
+      await costWallet(deps(s.db, pastOf({}).past), s.walletId, NOW);
+
+      // Out once, at what it cost: 5 left at $100, and $100 made on the 5 sold.
+      expect(await held(s)).toEqual([tokensOf(5), "500"]);
+      expect(await realised(s)).toEqual(["100"]);
     });
 
     it("takes a partial sale out of the old shares before the buy that followed it", async () => {

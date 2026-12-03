@@ -194,6 +194,8 @@ export async function finishHistoryPass(
     readonly cursors: Readonly<Record<string, string>>;
     /** What was held before the oldest transaction read, on accounts whose first read found no empty moment. */
     readonly opening?: Readonly<Record<string, Opening>>;
+    /** Walks on accounts that are gone, ended this pass: dropped with the cursors and openings they gave. */
+    readonly ended?: readonly string[];
     readonly now: Date;
     readonly nextRunAfter: Date;
     readonly claimedAt?: Date | null;
@@ -207,6 +209,7 @@ export async function finishHistoryPass(
         opening: sql`${historyJobs.opening} || ${JSON.stringify(input.opening ?? {})}::jsonb`,
       })
       .where(eq(historyJobs.walletId, input.walletId));
+    for (const account of input.ended ?? []) await dropWalk(tx, input.walletId, account);
     await tx
       .update(historyJobs)
       .set({

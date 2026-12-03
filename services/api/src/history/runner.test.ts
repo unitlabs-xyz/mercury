@@ -20,7 +20,14 @@ import { DORMANT_IDLE_MS, RECENT_IDLE_MS } from "../jobs/tiers.js";
 import type { Log } from "../log/index.js";
 import { RateLimited, REFUSAL_PAUSE_MS } from "./budget.js";
 import { queueHistory } from "./queue.js";
-import { PAST_GIVE_UP_AFTER, costPass, historyPass, listedMints, nextPassIn } from "./runner.js";
+import {
+  OWN_WAIT_GIVE_UP_AFTER,
+  PAST_GIVE_UP_AFTER,
+  costPass,
+  historyPass,
+  listedMints,
+  nextPassIn,
+} from "./runner.js";
 import type { KaminoLoans } from "../lending/kamino-loans.js";
 import type { LendingPosition } from "../lending/ports.js";
 
@@ -294,7 +301,11 @@ describe("historyPass, with the wallet's loan", () => {
   it("books a liquidation it finds as a sale, against what the shares had cost", async () => {
     const s = await seed();
     await queueHistory(s.db, { walletId: s.walletId, userId: s.userId, now: new Date(T0) });
-    await s.db.update(historyJobs).set({ status: "done" }).where(eq(historyJobs.walletId, s.walletId));
+    // Costed, as a costing leaves it: done, and when.
+    await s.db
+      .update(historyJobs)
+      .set({ status: "done", costedAt: new Date(T0) })
+      .where(eq(historyJobs.walletId, s.walletId));
     const [i] = await s.db.insert(instruments).values({ ticker: "TSLA", name: "Tesla" }).returning();
     const [t] = await s.db
       .insert(tokens)
@@ -385,6 +396,24 @@ describe("listedMints", () => {
     expect([...mints]).toEqual(["USDC"]);
   });
 });
+
+const costBoard: PriceBoard = {
+  pricesFor: async (mints) =>
+    new Map(
+      mints.map((mint) => [
+        mint,
+        {
+          mint,
+          usdPricePerToken: D(77),
+          pricePerShare: D(77),
+          changePct24h: null,
+          liquidityUsd: D(0),
+          multiplier: D(1),
+          observedAt: null,
+        },
+      ]),
+    ),
+};
 
 describe("costPass", () => {
   const seedRead = async () => {
@@ -498,6 +527,62 @@ describe("costPass", () => {
     const [lot] = await s.db.select().from(lots).where(eq(lots.walletId, s.walletId));
     expect(lot).toMatchObject({ estimateSource: "link_day_price" });
     expect(D(lot!.unitCostUsd).toString()).toBe("77");
+  });
+});
+
+describe("costPass, shares from another of the person's wallets", () => {
+  it("waits for that wallet's costing, never gives up on the past price for it, and stops waiting after a while", async () => {
+    const s = await seed();
+    const OTHER = "Other1111111111111111111111111111111111111";
+    const [other] = await s.db
+      .insert(wallets)
+      .values({
+        userId: s.userId,
+        address: OTHER,
+        kind: "external",
+        isPrimary: false,
+        linkedAt: new Date(T0),
+      })
+      .returning();
+    await queueHistory(s.db, { walletId: other!.id, userId: s.userId, now: new Date(T0) });
+    await queueHistory(s.db, { walletId: s.walletId, userId: s.userId, now: new Date(T0) });
+    await s.db.update(historyJobs).set({ status: "read" }).where(eq(historyJobs.walletId, s.walletId));
+    await s.db.insert(historyTxs).values({ signature: "S1", slot: 1n, blockTime: new Date(T0), raw: {} });
+    await s.db.insert(historyEvents).values({
+      walletId: s.walletId,
+      account: ACCT,
+      signature: "S1",
+      blockTime: new Date(T0),
+      kind: "in",
+      mint: TSLAX,
+      amountRaw: 100_000_000n,
+      sourceOwner: OTHER,
+    });
+    const [i] = await s.db.insert(instruments).values({ ticker: "TSLA", name: "Tesla" }).returning();
+    await s.db
+      .insert(tokens)
+      .values({ instrumentId: i!.id, mint: TSLAX, symbol: "TSLAx", issuer: "backed", decimals: 8 });
+
+    let clock = T0;
+    const pass = costPass({
+      db: s.db,
+      past: { priceAt: async () => D(250) },
+      board: costBoard,
+      now: () => clock,
+      log,
+    });
+    for (let n = 1; n <= OWN_WAIT_GIVE_UP_AFTER; n++) {
+      expect(await pass()).toMatch(/^waiting for another of the person's wallets/);
+      // Resting until its wait is over.
+      expect(await pass()).toBeNull();
+      clock += 60 * 60_000;
+    }
+    expect((await s.job()).status).toBe("read");
+    // Waited long enough: priced from outside, at the past price, which waiting never gave up on.
+    expect(await pass()).toBe("first costing: 1 lots, 0 dividends from 1 movements");
+    const [lot] = await s.db.select().from(lots).where(eq(lots.walletId, s.walletId));
+    expect(lot).toMatchObject({ estimateSource: "market_price" });
+    expect(D(lot!.unitCostUsd).toString()).toBe("250");
   });
 });
 
