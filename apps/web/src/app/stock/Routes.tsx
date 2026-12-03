@@ -69,8 +69,8 @@ export const Routes = ({
               <InfoTip label="About these prices">
                 {refused.length > 0 &&
                   `${refused.map((c) => `${c.symbol}: ${REJECTION[c.rejection ?? ""] ?? "unusable"}`).join(" · ")}. `}
-                Prices are per real share, corrected by each token's multiplier, and re-quoted whenever the
-                amount changes. The best route is raised in white.
+                The same stock is sold as different tokens. Each price here is for one real share, so they
+                compare directly, and the marked one is the best for this amount.
               </InfoTip>
             </span>
           }

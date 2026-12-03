@@ -1,10 +1,20 @@
+import { useSyncExternalStore } from "react";
 import { usePrivy } from "@privy-io/react-auth";
 import { useQuery } from "@tanstack/react-query";
-import type { HistoryRange, MarketStatus, Money, Portfolio, PortfolioHistory } from "@mercury/types";
+import type {
+  HistoryRange,
+  MarketStatus,
+  Money,
+  Portfolio,
+  PortfolioHistory,
+  PortfolioSummary,
+} from "@mercury/types";
 import type { ActivityReceipt } from "@mercury/view";
 import { SAMPLE_NO_LOGIN } from "../dev/sample";
 import { apiFetch } from "./client";
+import { whileActive } from "./idle";
 import { LIVE } from "./live";
+import { ALL_WALLETS, chosenWallet, subscribeChoice, WALLET_HEADER } from "./wallet-choice";
 
 /**
  * The app's reads from our own API.
@@ -27,14 +37,20 @@ export const useSignedIn = (): boolean => {
   return SAMPLE_NO_LOGIN || (ready && authenticated);
 };
 
-/** Holdings and cash, as the server last recorded them. A read writes nothing:
- * the books are brought level with the chain by the background sync. */
-export const usePortfolio = () => {
+/**
+ * Holdings and cash, as the server last recorded them. A read writes nothing:
+ * the books are brought level with the chain by the background sync.
+ *
+ * `read: false` asks for nothing and only listens: what the page holding the
+ * read already has, for a part of the screen that must not add a poll of its
+ * own, such as the header on every page.
+ */
+export const usePortfolio = (opts: { readonly read?: boolean } = {}) => {
   const signedIn = useSignedIn();
   return useQuery({
     queryKey: ["api", "portfolio"],
     queryFn: () => apiFetch<Portfolio>("/v1/portfolio"),
-    enabled: signedIn,
+    enabled: signedIn && opts.read !== false,
     ...LIVE,
     retry: (attempt) => attempt < 1,
   });
@@ -48,23 +64,32 @@ export const usePortfolio = () => {
  * the live balance would be three hundred and sixty requests an hour for one
  * new point. A minute is still well inside the hour it is waiting for.
  */
-export const usePortfolioHistory = (range: HistoryRange) => {
+export const usePortfolioHistory = (range: HistoryRange, wallet?: typeof ALL_WALLETS) => {
   const signedIn = useSignedIn();
   return useQuery({
-    queryKey: ["api", "portfolio", "history", range],
-    queryFn: () => apiFetch<PortfolioHistory>(`/v1/portfolio/history?range=${range}`),
+    // Every wallet at once is its own query, the same whichever wallet is chosen.
+    queryKey:
+      wallet === undefined
+        ? ["api", "portfolio", "history", range]
+        : ["api", "portfolio", wallet, "history", range],
+    queryFn: () =>
+      apiFetch<PortfolioHistory>(
+        `/v1/portfolio/history?range=${range}`,
+        wallet === undefined ? {} : { headers: { [WALLET_HEADER]: wallet } },
+      ),
     enabled: signedIn,
     staleTime: 60_000,
-    refetchInterval: 60_000,
+    ...whileActive(60_000),
   });
 };
 
-export const useMoney = () => {
+/** `read: false` asks for nothing and only listens, as `usePortfolio`'s does. */
+export const useMoney = (opts: { readonly read?: boolean } = {}) => {
   const signedIn = useSignedIn();
   return useQuery({
     queryKey: ["api", "money"],
     queryFn: () => apiFetch<Money>("/v1/money"),
-    enabled: signedIn,
+    enabled: signedIn && opts.read !== false,
     ...LIVE,
   });
 };
@@ -118,5 +143,49 @@ export const useMarketStatus = () => {
     enabled: signedIn,
     staleTime: 60_000,
     refetchInterval: 60_000,
+  });
+};
+
+/**
+ * The summary at the top of Home, across every wallet. Read from the
+ * server's records alone, so a minute is plenty: it moves with the hourly
+ * readings and the history reader. Only asked for once something is linked.
+ */
+export const usePortfolioSummary = (enabled: boolean) => {
+  const signedIn = useSignedIn();
+  return useQuery({
+    queryKey: ["api", "summary"],
+    queryFn: () => apiFetch<PortfolioSummary>("/v1/portfolio/summary"),
+    enabled: signedIn && enabled,
+    staleTime: 60_000,
+    ...whileActive(60_000),
+  });
+};
+
+/**
+ * Every wallet at once, live, whichever is chosen. Each read of it reads every
+ * wallet on the chain, so it is for what needs every wallet's live figures,
+ * such as every loan together.
+ *
+ * With every wallet chosen, it is the page's own read (`usePortfolio`), the
+ * same query rather than a second request for the same answer.
+ *
+ * `everyMs` reads it that often instead, and not again on focus: for a figure
+ * that a few minutes do not change the meaning of, such as each wallet's share.
+ */
+export const useAllWalletsPortfolio = (enabled: boolean, opts: { readonly everyMs?: number } = {}) => {
+  const signedIn = useSignedIn();
+  const together = useSyncExternalStore(subscribeChoice, chosenWallet, chosenWallet) === ALL_WALLETS;
+  return useQuery({
+    queryKey: together ? ["api", "portfolio"] : ["api", "portfolio", ALL_WALLETS],
+    queryFn: () =>
+      together
+        ? apiFetch<Portfolio>("/v1/portfolio")
+        : apiFetch<Portfolio>("/v1/portfolio", { headers: { [WALLET_HEADER]: ALL_WALLETS } }),
+    enabled: signedIn && enabled,
+    ...(opts.everyMs === undefined
+      ? LIVE
+      : { staleTime: opts.everyMs, ...whileActive(opts.everyMs), refetchOnWindowFocus: false }),
+    retry: (attempt) => attempt < 1,
   });
 };

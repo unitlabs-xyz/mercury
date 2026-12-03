@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { D, type Decimal } from "@mercury/core";
 import { BasketService } from "../service.js";
+import { testWallet } from "../../../wallets/testing.js";
 import { BasketFundingPreflightError, type BasketProvider, type BasketStore } from "../deps.js";
 import type { BasketTemplate } from "../primitives.js";
 
@@ -739,4 +741,385 @@ it("does not submit a withdrawal when its durable intent cannot be saved", async
     "db unavailable",
   );
   expect(submitted).toBe(0);
+});
+
+describe("moving a linked wallet's basket into the Mercury wallet", () => {
+  const SOL = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp";
+  const owner = `${SOL}:PhantomWa11et1111111111111111111111111111111`;
+  const mercury = `${SOL}:MercuryWa11et111111111111111111111111111111`;
+  const asset = (mint: string) => `${SOL}/spl:${mint}`;
+  const [TSLAX, NVDAX] = ["TSLAxMint", "NVDAxMint"];
+  const message = (recipientAccountId: string, assets = [{ assetId: asset(TSLAX), amountRaw: "100" }]) => ({
+    portfolioId: "p-1",
+    recipientAccountId,
+    assets,
+    nonce: `0x${"b".repeat(64)}`,
+    expiresAt: Math.floor(Date.now() / 1000) + 600,
+    liquidate: false,
+  });
+
+  /** A basket holding $300 of TSLAx (100 raw) and $900 of NVDAx (300 raw): $1,200, into which $600 went. */
+  const moving = (
+    netFunding?: () => Promise<Decimal | null>,
+    settling = false,
+    openRecipientAccounts?: (owner: string, mints: readonly string[]) => Promise<number>,
+    who: string = owner,
+    /** Whether an exit counts as settling once Glider took it, as the real store has it. */
+    settlesOnceAttached = false,
+    /** How many submissions Glider refuses before it takes one. */
+    gliderFailsFirst = 0,
+  ) => {
+    let submitted = 0;
+    let refused = 0;
+    let attached = 0;
+    let saved: Parameters<BasketStore["saveExitIntent"]>[0] | undefined;
+    let preparedFor = "";
+    const signed = message(mercury);
+    const service = new BasketService({
+      store: {
+        ...store(basket),
+        exitSettling: async () => settling || (settlesOnceAttached && attached > 0),
+        saveExitIntent: async (action) => {
+          saved = action;
+          return { id: "intent-1", ...action, operationId: null, submittedAt: null, createdAt: new Date() };
+        },
+        attachExitOperation: async () => {
+          attached += 1;
+        },
+      },
+      provider: provider({
+        portfolios: async () => [
+          {
+            portfolioId: "p-1",
+            ownerAccountId: who,
+            strategyId: "remote-1",
+            smartAccounts: [{ accountId: `${SOL}:Vau1tAccount1111111111111111111111111111` }],
+          },
+        ],
+        portfolio: async () => ({
+          portfolioId: "p-1",
+          ownerAccountId: who,
+          strategyId: "remote-1",
+          smartAccounts: [{ accountId: `${SOL}:Vau1tAccount1111111111111111111111111111` }],
+          schedule: null,
+        }),
+        positions: async () => ({
+          portfolioId: "p-1",
+          totalValueUsd: "1200",
+          inTransitUsd: "0",
+          fetchedAt: new Date().toISOString(),
+          warnings: [],
+          assets: [
+            {
+              assetId: asset(TSLAX),
+              smartAccountId: `${SOL}:Vau1tAccount1111111111111111111111111111`,
+              symbol: "TSLAx",
+              decimals: 8,
+              balance: "1",
+              balanceRaw: "100",
+              priceUsd: "3",
+              valueUsd: "300",
+            },
+            {
+              assetId: asset(NVDAX),
+              smartAccountId: `${SOL}:Vau1tAccount1111111111111111111111111111`,
+              symbol: "NVDAx",
+              decimals: 8,
+              balance: "3",
+              balanceRaw: "300",
+              priceUsd: "3",
+              valueUsd: "900",
+            },
+          ],
+        }),
+        prepareExit: async (_id, _mode, recipient) => {
+          preparedFor = recipient;
+          return {
+            expiresAt: new Date(signed.expiresAt * 1000).toISOString(),
+            authorization: { kind: "solana-message", text: "Withdraw to your Mercury wallet" },
+            message: signed,
+          };
+        },
+        submitExit: async () => {
+          if (refused < gliderFailsFirst) {
+            refused += 1;
+            throw new Error("glider down");
+          }
+          submitted += 1;
+          // Glider takes a moment, which is where two submits would interleave.
+          await new Promise((r) => setTimeout(r, 5));
+          return { operationId: "op-move", submittedAt: new Date().toISOString() };
+        },
+      }),
+      history: {
+        tokenAccountsFor: async () => [],
+        signatures: async () => [],
+        transaction: async () => null,
+      },
+      ...(netFunding === undefined ? {} : { netFunding }),
+      ...(openRecipientAccounts === undefined ? {} : { openRecipientAccounts }),
+    });
+    return {
+      service,
+      signed,
+      saved: () => saved,
+      preparedFor: () => preparedFor,
+      submitted: () => submitted,
+    };
+  };
+
+  it("asks Glider for an exit paid out to the Mercury wallet, and checks that is what came back", async () => {
+    const m = moving();
+    await expect(
+      m.service.prepareExit(
+        "nvidia",
+        owner,
+        "in_kind",
+        [{ assetId: asset(TSLAX), amountRaw: "100" }],
+        mercury,
+      ),
+    ).resolves.toMatchObject({ recipientAccountId: mercury });
+    expect(m.preparedFor()).toBe(mercury);
+  });
+
+  it("refuses a second exit while the last one from the basket is still settling, before anything is signed", async () => {
+    const m = moving(async () => D(600), true);
+    await expect(
+      m.service.prepareExit(
+        "nvidia",
+        owner,
+        "in_kind",
+        [{ assetId: asset(TSLAX), amountRaw: "100" }],
+        mercury,
+      ),
+    ).rejects.toMatchObject({ code: "exit_settling", status: 409 });
+    await expect(
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", m.signed, "sig", "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "exit_settling" });
+    // Nothing saved, so no second share of the same funding.
+    expect(m.saved()).toBeUndefined();
+  });
+
+  /** A real key, so the owner's signature over what Glider asked them to sign is checked as it is live. */
+  const signedMove = async (
+    openRecipientAccounts: (o: string, mints: readonly string[]) => Promise<number>,
+  ) => {
+    const phantom = await testWallet();
+    const who = `${SOL}:${phantom.address}`;
+    const m = moving(undefined, false, openRecipientAccounts, who);
+    const prepared = await m.service.prepareExit(
+      "nvidia",
+      who,
+      "in_kind",
+      [{ assetId: asset(TSLAX), amountRaw: "100" }],
+      mercury,
+    );
+    return { ...m, phantom, who, prepared };
+  };
+
+  it("opens nothing when a move is prepared: anyone can ask, and nothing is signed yet", async () => {
+    const opened: unknown[] = [];
+    await signedMove(async (o, mints) => {
+      opened.push([o, mints]);
+      return 1;
+    });
+    expect(opened).toEqual([]);
+  });
+
+  it("opens the Mercury wallet's accounts once the owner's signature checks, before the exit goes to Glider", async () => {
+    const order: string[] = [];
+    const opened: [string, readonly string[]][] = [];
+    const m = await signedMove(async (o, mints) => {
+      order.push(`opened, ${m.submitted()} sent`);
+      opened.push([o, mints]);
+      return mints.length;
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    await m.service.submitExit(
+      "nvidia",
+      "user-1",
+      m.who,
+      "in_kind",
+      m.signed,
+      signature,
+      "withdraw",
+      mercury,
+    );
+    expect(opened).toEqual([["MercuryWa11et111111111111111111111111111111", [TSLAX]]]);
+    expect(order).toEqual(["opened, 0 sent"]);
+    expect(m.submitted()).toBe(1);
+  });
+
+  it("opens nothing and sends nothing for a signature that is not the owner's", async () => {
+    let opened = false;
+    const m = await signedMove(async () => {
+      opened = true;
+      return 1;
+    });
+    const stranger = await testWallet();
+    const forged = await stranger.sign(m.prepared.authorization.text);
+    await expect(
+      m.service.submitExit("nvidia", "user-1", m.who, "in_kind", m.signed, forged, "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "invalid_exit", status: 400 });
+    expect(opened).toBe(false);
+    expect(m.submitted()).toBe(0);
+    expect(m.saved()).toBeUndefined();
+  });
+
+  it("asks for the move to be reviewed again where it was never prepared here, opening nothing", async () => {
+    let opened = false;
+    const phantom = await testWallet();
+    const who = `${SOL}:${phantom.address}`;
+    const m = moving(
+      undefined,
+      false,
+      async () => {
+        opened = true;
+        return 1;
+      },
+      who,
+    );
+    const signature = await phantom.sign("Withdraw to your Mercury wallet");
+    await expect(
+      m.service.submitExit("nvidia", "user-1", who, "in_kind", m.signed, signature, "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "authorization_expired" });
+    expect(opened).toBe(false);
+  });
+
+  it("opens nothing for exit terms other than the ones prepared, though the signature over the prepared text checks", async () => {
+    let opened: readonly string[] | undefined;
+    const m = await signedMove(async (_o, mints) => {
+      opened = mints;
+      return mints.length;
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    // Any mints at all, named beside a real signature: the relayer would pay rent on an account for each.
+    const tampered = {
+      ...m.signed,
+      assets: Array.from({ length: 10 }, (_, i) => ({ assetId: asset(`Junk${i}Mint`), amountRaw: "1" })),
+    };
+    await expect(
+      m.service.submitExit("nvidia", "user-1", m.who, "in_kind", tampered, signature, "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "invalid_exit", status: 400 });
+    expect(opened).toBeUndefined();
+    expect(m.submitted()).toBe(0);
+    expect(m.saved()).toBeUndefined();
+  });
+
+  it("lets only one of two exits from the same basket through when both are submitted at once", async () => {
+    const m = moving(undefined, false, undefined, owner, true);
+    const second = { ...message(mercury), nonce: `0x${"c".repeat(64)}` };
+    const results = await Promise.allSettled([
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", m.signed, "sig", "withdraw", mercury),
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", second, "sig", "withdraw", mercury),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
+    expect((results[1] as PromiseRejectedResult).reason).toMatchObject({ code: "exit_settling" });
+    expect(m.submitted()).toBe(1);
+  });
+
+  it("lets the next exit through when the one before it failed, so one failure holds nothing up", async () => {
+    const m = moving(undefined, false, undefined, owner, true, 1);
+    const second = { ...message(mercury), nonce: `0x${"d".repeat(64)}` };
+    const results = await Promise.allSettled([
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", m.signed, "sig", "withdraw", mercury),
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", second, "sig", "withdraw", mercury),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled"]);
+    expect(m.submitted()).toBe(1);
+  });
+
+  it("opens nothing for a move whose terms were changed after they were prepared, not only its assets", async () => {
+    let opened = false;
+    const m = await signedMove(async () => {
+      opened = true;
+      return 1;
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    // Same nonce, assets and signature, a later expiry: not the terms the owner was shown.
+    const changed = { ...m.signed, expiresAt: m.signed.expiresAt + 3_600 };
+    await expect(
+      m.service.submitExit("nvidia", "user-1", m.who, "in_kind", changed, signature, "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "invalid_exit" });
+    expect(opened).toBe(false);
+    expect(m.submitted()).toBe(0);
+  });
+
+  it("still sends a move whose terms are exactly the ones prepared, after a round trip through the browser", async () => {
+    const opened: (readonly string[])[] = [];
+    const m = await signedMove(async (_o, mints) => {
+      opened.push(mints);
+      return mints.length;
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    // What the web sends back is the prepared message as JSON: a copy, not the same object.
+    const roundTripped = JSON.parse(JSON.stringify(m.prepared.message)) as typeof m.signed;
+    await m.service.submitExit(
+      "nvidia",
+      "user-1",
+      m.who,
+      "in_kind",
+      roundTripped,
+      signature,
+      "withdraw",
+      mercury,
+    );
+    expect(opened).toEqual([[TSLAX]]);
+    expect(m.submitted()).toBe(1);
+  });
+
+  it("sends nothing to Glider when the accounts could not be opened", async () => {
+    const m = await signedMove(async () => {
+      throw new Error("node down");
+    });
+    const signature = await m.phantom.sign(m.prepared.authorization.text);
+    await expect(
+      m.service.submitExit("nvidia", "user-1", m.who, "in_kind", m.signed, signature, "withdraw", mercury),
+    ).rejects.toMatchObject({ code: "accounts_unavailable", status: 503 });
+    expect(m.submitted()).toBe(0);
+  });
+
+  it("opens nothing for a withdrawal back to the owner", async () => {
+    let asked = false;
+    const m = moving(undefined, false, async () => {
+      asked = true;
+      return 0;
+    });
+    await m.service
+      .prepareExit("nvidia", owner, "in_kind", [{ assetId: asset(TSLAX), amountRaw: "100" }])
+      .catch(() => undefined);
+    expect(asked).toBe(false);
+  });
+
+  it("refuses a signed move whose recipient is not the one it was submitted for", async () => {
+    const m = moving();
+    await expect(
+      m.service.submitExit("nvidia", "user-1", owner, "in_kind", m.signed, "sig", "withdraw", owner),
+    ).rejects.toMatchObject({ code: "invalid_exit" });
+  });
+
+  it("records each exited asset's share of what the basket cost: net funding split by value at exit", async () => {
+    // Half the NVDAx ($450) and all the TSLAx ($300): $750 of $1,200 leaves, carrying $375 of the $600 put in.
+    const m = moving(async () => D(600));
+    const both = message(mercury, [
+      { assetId: asset(TSLAX), amountRaw: "100" },
+      { assetId: asset(NVDAX), amountRaw: "150" },
+    ]);
+    await m.service.submitExit("nvidia", "user-1", owner, "in_kind", both, "sig", "withdraw", mercury);
+    expect(m.saved()?.payload).toMatchObject({
+      recipientAccountId: mercury,
+      exitCosts: [
+        { mint: TSLAX, costUsd: "150" },
+        { mint: NVDAX, costUsd: "225" },
+      ],
+    });
+  });
+
+  it("carries no cost when what went into the basket is not fully known, or nothing was put in", async () => {
+    for (const funding of [async () => null, async () => D(0)]) {
+      const m = moving(funding);
+      await m.service.submitExit("nvidia", "user-1", owner, "in_kind", m.signed, "sig", "withdraw", mercury);
+      expect(m.saved()?.payload.exitCosts).toBeUndefined();
+    }
+  });
 });

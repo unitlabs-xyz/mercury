@@ -6,6 +6,7 @@ import { ArrowUp, Card, Plus } from "../../ui/icons";
 import { pct, usd, usdCompact, usdSigned } from "@mercury/view";
 import { ValueChart, useHistory, type Range } from "../ValueChart";
 import { usePortfolioHistory } from "../../api/hooks";
+import type { ALL_WALLETS } from "../../api/wallet-choice";
 import { HexAllocation, type Slice } from "./HexAllocation";
 import { RailHead, RangeSwitch } from "../../ui/ds";
 import type { Model } from "./model";
@@ -30,8 +31,14 @@ export const performancePercent = (change: number, openingValue: number): number
  * it is the number that shrinks every time a loan is used to buy more
  * collateral. The maths is the server's `safeUntilDrop`.
  */
-export const borrowedSub = (m: Model): string => {
+export const borrowedSub = (m: Model, together = false): string => {
   if (m.debtIsStale) return "As of an hour ago — we could not reach Kamino";
+  /*
+   * Every wallet at once has no one loan to describe: each has its own health
+   * and room, listed under Borrowing. Headroom or "safe unless" here would be
+   * one wallet's figure dressed up as all of them.
+   */
+  if (together) return m.borrowed > 0 ? "Across your wallets' loans" : "No wallet has a loan";
   if (m.borrowed <= 0) {
     return m.power > 0 ? `${usdCompact(m.available)} more available` : "Nothing to borrow against";
   }
@@ -83,8 +90,10 @@ export const basketPnlSub = (m: Model): string => {
 };
 
 /** Red once a fall has taken the loan somewhere the owner has to act on. */
-export const borrowedTone = (m: Model): "down" | undefined =>
-  m.health === "margin_call" || m.health === "liquidation" || m.health === "over_limit" ? "down" : undefined;
+export const borrowedTone = (m: Model, together = false): "down" | undefined =>
+  !together && (m.health === "margin_call" || m.health === "liquidation" || m.health === "over_limit")
+    ? "down"
+    : undefined;
 
 export const HeaderFigure = ({
   label,
@@ -93,12 +102,15 @@ export const HeaderFigure = ({
   tone,
   size = "lg",
   loading = false,
+  bare = false,
 }: {
   label: string;
   value: ReactNode;
   sub?: ReactNode;
   tone?: "up" | "down" | "warn" | undefined;
   size?: "lg" | "md";
+  /** The label and the figure alone: no line under it, while loading either. */
+  bare?: boolean;
   /**
    * The figure is not known yet. The label still is, so it stays: these six
    * read as a set, and an em-dash beside a pulsing net worth said "nothing
@@ -114,9 +126,11 @@ export const HeaderFigure = ({
       <dd className="mt-[7px]">
         <Skeleton className={size === "md" ? "h-[23px] w-20" : "h-6 w-24"} />
       </dd>
-      <dd className={size === "md" ? "mt-1.5" : "mt-[11px]"}>
-        <Skeleton className="h-4 w-28" />
-      </dd>
+      {!bare && (
+        <dd className={size === "md" ? "mt-1.5" : "mt-[11px]"}>
+          <Skeleton className="h-4 w-28" />
+        </dd>
+      )}
     </div>
   ) : (
     <div className="min-w-0">
@@ -135,7 +149,7 @@ export const HeaderFigure = ({
       >
         {value}
       </dd>
-      {sub && (
+      {sub && !bare && (
         <dd
           // A 16px line so descenders (the g of "borrowing") are not clipped by the
           // truncation; 2px less above keeps the text where it was. On a phone's
@@ -197,16 +211,19 @@ export const earnSub = (inEarn: number, stale: boolean) => {
 export const AccountHeader = ({
   m,
   dash,
-  inEarn,
-  earnIsStale = false,
   failed = false,
+  together = false,
+  calculating = false,
+  movable = false,
 }: {
   m: Model | undefined;
   dash: Dashboard | undefined;
-  /** Cash in the Earn vault. Not in `m.cash`, which is what can be spent now. */
-  inEarn: number;
-  /** Kamino could not be read, so `inEarn` is the last hourly reading. */
-  earnIsStale?: boolean;
+  /** Every wallet at once: the debt is several loans, each described under Borrowing. */
+  together?: boolean;
+  /** A linked wallet whose past is still being read: its stock P&L waits for it. */
+  calculating?: boolean;
+  /** A linked wallet: what it holds can be moved into the Mercury wallet. */
+  movable?: boolean;
   /** The refresh failed. The banner above says so; these figures must not
       pulse as though an answer were still coming. */
   failed?: boolean;
@@ -237,6 +254,7 @@ export const AccountHeader = ({
           <ButtonLink to="?send=usdc" icon={<ArrowUp className="rotate-45" />}>
             Send
           </ButtonLink>
+          {movable && <ButtonLink to="?move=1">Move to Mercury</ButtonLink>}
           {/* A shortcut only while the bill is close; otherwise the card panel owns it. */}
           {owes && Date.parse(card.statementDue) - Date.now() < 7 * 86_400_000 && (
             <Button icon={<Card />}>Pay card {usdCompact(card.statementBalanceUsd)}</Button>
@@ -255,53 +273,41 @@ export const AccountHeader = ({
           m && m.basketUsd > 0 ? "xl:pl-10" : "xl:pl-[85px]"
         }`}
       >
+        <HeaderFigure bare label="Holdings" loading={waiting} value={m ? usd(m.stocks) : "—"} />
         <HeaderFigure
-          label="Holdings"
-          loading={waiting}
-          value={m ? usd(m.stocks) : "—"}
-          sub={m ? `${m.rows.length} positions` : undefined}
-        />
-        <HeaderFigure
+          bare
           label="Stock P&L"
           loading={waiting}
-          value={m ? usdSigned(m.costBasis > 0 ? m.marketReturnUsd : 0) : "—"}
-          sub={m ? stockPnlSub(m) : undefined}
-          tone={m && m.costBasis > 0 ? (m.marketReturnUsd < 0 ? "down" : "up") : undefined}
+          value={calculating ? "Calculating…" : m ? usdSigned(m.costBasis > 0 ? m.marketReturnUsd : 0) : "—"}
+          tone={!calculating && m && m.costBasis > 0 ? (m.marketReturnUsd < 0 ? "down" : "up") : undefined}
         />
         {/* Only for an account that holds one. A basket's return is a total
             and cannot join the stacked figure beside it, so it gets its own. */}
         {m && m.basketUsd > 0 && (
           <HeaderFigure
+            bare
             label="Baskets"
             value={usd(m.basketUsd)}
-            sub={basketPnlSub(m)}
             /* No tone: this is what the baskets are worth, not what they made.
                Tinted by the return's sign, $3.99 down four cents was printed in
-               the loss colour and read as a negative balance. The figures that
-               carry a tone are the ones that carry a sign — the line below
-               already says −$0.04. */
+               the loss colour and read as a negative balance. */
           />
         )}
+        <HeaderFigure bare label="Cash" loading={waiting} value={m ? usd(m.cash) : "—"} />
         <HeaderFigure
-          label="Cash"
-          loading={waiting}
-          value={m ? usd(m.cash) : "—"}
-          sub={earnSub(inEarn, earnIsStale)}
-        />
-        <HeaderFigure
+          bare
           label="Borrowed"
           loading={waiting}
           value={m ? usd(m.borrowed) : "—"}
-          sub={m ? borrowedSub(m) : undefined}
-          tone={m ? borrowedTone(m) : undefined}
+          tone={m ? borrowedTone(m, together) : undefined}
         />
         <HeaderFigure
+          bare
           label="Card due"
           /* `card` null is a real answer — "No card yet". Only an absent
              dashboard is unknown, so only that pulses. */
           loading={dash === undefined}
           value={card ? usd(card.statementBalanceUsd) : "—"}
-          sub={card ? (owes ? relDay(card.statementDue) : "Nothing due") : "No card yet"}
           tone={
             owes && !card.autopay && ["today", "tomorrow"].includes(relDay(card.statementDue))
               ? "warn"
@@ -323,16 +329,25 @@ export const AccountHeader = ({
  * beside it, the range switch top right, and the dot chart under them.
  */
 export const Performance = ({
-  m,
+  total,
   range,
   setRange,
+  wallet,
+  title = "Account value",
+  framed = true,
 }: {
-  m: Model | undefined;
+  /** Net worth now, said instead of a change while there is no line; undefined while loading. */
+  total: number | undefined;
   range: Range;
   setRange: (r: Range) => void;
+  /** Every wallet at once whichever is chosen; left out, the chosen wallet. */
+  wallet?: typeof ALL_WALLETS;
+  title?: string;
+  /** Its own white card on Home; bare inside a panel that already is one. */
+  framed?: boolean;
 }) => {
-  const history = useHistory(range);
-  const recorded = usePortfolioHistory(range).data?.points;
+  const history = useHistory(range, wallet);
+  const recorded = usePortfolioHistory(range, wallet).data?.points;
   const first = history?.points[0]?.value;
   const last = history?.points[history.points.length - 1]?.value;
   const change = first !== undefined && last !== undefined ? last - first : null;
@@ -355,12 +370,12 @@ export const Performance = ({
   const down = change !== null && change < 0 && !flat;
   return (
     <section
-      aria-label="Account value history"
-      className="flex min-w-0 flex-col rounded-xl bg-white px-4 pt-5 pb-5 sm:px-6"
+      aria-label={`${title} history`}
+      className={`flex min-w-0 flex-col ${framed ? "rounded-xl bg-white px-4 pt-5 pb-5 sm:px-6" : ""}`}
     >
       <header className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="text-[14px] leading-none font-medium text-ds-ink">Account value</h2>
+          <h2 className="text-[14px] leading-none font-medium text-ds-ink">{title}</h2>
           {change !== null && first !== undefined ? (
             <p className="mt-[11px] flex flex-wrap items-center gap-x-2">
               <span
@@ -389,16 +404,18 @@ export const Performance = ({
             </p>
           ) : (
             <p className="mt-2 text-[14px] leading-none text-ds-muted">
-              {m ? `Net worth ${usd(m.total)}` : <Skeleton className="h-[14px] w-36" />}
+              {total !== undefined ? `Net worth ${usd(total)}` : <Skeleton className="h-[14px] w-36" />}
             </p>
           )}
         </div>
         <RangeSwitch options={RANGES} value={range} onChange={setRange} />
       </header>
       {/* The chart takes its full height only when there is a line to draw. */}
-      <div className={`mt-[14px] flex flex-1 ${history ? "min-h-[365px]" : ""}`}>
+      {/* Home's card stretches to its neighbour's height; inside another panel it takes only what the chart needs. */}
+      <div className={`mt-[14px] flex flex-1 ${history && framed ? "min-h-[365px]" : ""}`}>
         <ValueChart
           range={range}
+          {...(wallet === undefined ? {} : { wallet })}
           onZoom={(dir) =>
             setRange(RANGES[Math.min(RANGES.length - 1, Math.max(0, RANGES.indexOf(range) + dir))]!)
           }

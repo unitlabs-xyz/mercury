@@ -3,7 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MotionConfig } from "motion/react";
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef } from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigationType } from "react-router-dom";
+import { onWake, PAUSES_WHEN_IDLE } from "./api/idle";
 import { Login, RequireAuth } from "./auth/Login";
+import { forgetAccount, forgetWhenSignedOut, sessionEnded } from "./auth/sign-out";
 import { EASE } from "./motion/config";
 
 /**
@@ -35,6 +37,19 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchOnWindowFocus: false, retry: 1 } },
 });
 
+/*
+ * The first input after an idle spell reads every poll that stopped for it
+ * (`api/idle.ts`): what is on screen is minutes old, and a stopped poll only
+ * starts again after a read of its own.
+ */
+onWake(
+  () =>
+    void queryClient.refetchQueries({
+      type: "active",
+      predicate: (query) => query.meta?.[PAUSES_WHEN_IDLE] === true,
+    }),
+);
+
 /** Holds the page ground while a route chunk arrives, so nothing flashes white. */
 const RouteFallback = () => <div className="min-h-dvh bg-page" />;
 
@@ -53,17 +68,19 @@ const ScrollToTop = () => {
 };
 
 /**
- * Forgets the account when its owner signs out. The account reads are keyed by
- * what they are, not whose, so without this the next person to sign in on the
- * same browser is shown the last one's balance, holdings and deposit address
- * until their own reads come back.
+ * Forgets the account when its session ends, by the Sign out button or not
+ * (expired, or signed out in another tab). The account reads are keyed by what
+ * they are, not whose, so without this the next person to sign in on the same
+ * browser is shown the last one's balance, holdings and deposit address until
+ * their own reads come back; and the wallet chosen is forgotten with them.
  */
 const ForgetOnSignOut = () => {
   const { ready, authenticated } = usePrivy();
   const signedIn = useRef(false);
   useEffect(() => {
     if (!ready) return;
-    if (signedIn.current && !authenticated) queryClient.clear();
+    if (sessionEnded(signedIn.current, authenticated)) forgetAccount(queryClient);
+    forgetWhenSignedOut(authenticated);
     signedIn.current = authenticated;
   }, [ready, authenticated]);
   return null;

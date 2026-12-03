@@ -34,7 +34,7 @@ import { fromCode } from "@kamino-finance/klend-sdk/dist/@codegen/klend/errors/i
 import { topUp, transferSol } from "./sponsor.js";
 import { kaminoSetupRent } from "./setup.js";
 import { WALLET_BYTES, rentFor } from "../rent.js";
-import { LendingRefused, SponsorShort } from "./ports.js";
+import { LendingRefused, OwnerShort, SponsorShort } from "./ports.js";
 import type {
   BuiltTransactions,
   CollateralTerms,
@@ -88,8 +88,8 @@ const dec = (v: { toString(): string }): Decimal => D(v.toString());
 
 export interface KaminoLendingConfig {
   readonly rpcUrl: string;
-  /** For program scans, which a starter RPC plan may refuse. Defaults to Solana's public RPC. */
-  readonly scanRpcUrl?: string;
+  /** The public endpoints, for program scans, which a keyed plan refuses or charges heavily for. Absent, Solana's own. */
+  readonly scans?: Rotation;
   /** The background jobs' public endpoints, taken in turn instead of `rpcUrl`. See `backgroundDeps`. */
   readonly rotation?: Rotation;
   /** How long a loaded market is reused. Refreshing reads every reserve and its oracle. */
@@ -148,7 +148,7 @@ export class KaminoLending implements LendingSource {
   private readonly rent: Pick<ChainReader, "rentExemption">;
 
   constructor(config: KaminoLendingConfig) {
-    this.rpc = createLendingRpc(config.rpcUrl, config.scanRpcUrl, config.rotation);
+    this.rpc = createLendingRpc(config.rpcUrl, config.scans, config.rotation);
     this.ttlMs = config.ttlMs ?? 30_000;
     this.rent = config.rent ?? {};
     this.positionOf = batchedLoader((wallets) => this.positions(wallets), null);
@@ -370,6 +370,8 @@ export class KaminoLending implements LendingSource {
       return { wire: getBase64EncodedWireTransaction(tx), messageBytes: Uint8Array.from(tx.messageBytes) };
     };
 
+    // Paying its own way, a first loan's setup is the wallet's rent: say so before it signs, not after.
+    if (sponsor === undefined && firstTime) await this.affordsSetup(owner.address);
     const ixs =
       sponsor === undefined
         ? actionIxs
@@ -390,6 +392,17 @@ export class KaminoLending implements LendingSource {
       // A blockhash lives about 150 slots, a minute; leave room for signing.
       expiresAt: new Date(Date.now() + 45_000),
     };
+  }
+
+  /** Throws `OwnerShort` when the wallet can't pay its own first-loan setup, the network fee and its own rent. */
+  private async affordsSetup(owner: Address): Promise<void> {
+    const [{ value: held }, setupRent, walletRent] = await Promise.all([
+      this.rpc.getBalance(owner).send(),
+      kaminoSetupRent(this.rent),
+      rentFor(this.rent, WALLET_BYTES),
+    ]);
+    const needed = setupRent + walletRent + OWNER_FEE_RESERVE;
+    if (held < needed) throw new OwnerShort(held, needed);
   }
 
   /**
@@ -451,6 +464,9 @@ export class KaminoLending implements LendingSource {
 
 /** The most a serialised transaction may be. */
 const MAX_TRANSACTION_BYTES = 1232;
+
+/** What a wallet paying its own way keeps for the network fee on top of its first loan's rent. */
+const OWNER_FEE_RESERVE = 100_000n;
 
 /** SOL the relayer keeps for its own signature fees while probing what a top-up needs. */
 const FEE_RESERVE = 1_000_000n;

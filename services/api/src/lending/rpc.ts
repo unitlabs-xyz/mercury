@@ -96,15 +96,18 @@ export const rotatingTransport = (
 };
 
 /**
- * One RPC client over two endpoints: `rpcUrl` for everything, `scanRpcUrl` for
- * program scans. Both retry on a 429. With `rotation`, everything but the
- * scans goes over it instead of `rpcUrl`.
+ * One RPC client: `rpcUrl` for everything, and program scans over `scans`, the
+ * public endpoints taken in turn, or Solana's own when none are given. Both
+ * retry on a 429. With `rotation`, everything but the scans goes over it
+ * instead of `rpcUrl`.
  */
-export function createLendingRpc(rpcUrl: string, scanRpcUrl: string = PUBLIC_RPC, rotation?: Rotation) {
+export function createLendingRpc(rpcUrl: string, scans?: Rotation, rotation?: Rotation) {
   const main = withRetry(
     rotation === undefined ? createDefaultRpcTransport({ url: rpcUrl }) : rotatingTransport(rotation),
   );
-  const scan = withRetry(createDefaultRpcTransport({ url: scanRpcUrl }));
+  const scan = withRetry(
+    scans === undefined ? createDefaultRpcTransport({ url: PUBLIC_RPC }) : rotatingTransport(scans),
+  );
   const transport: RpcTransport = (config) => {
     const method = (config.payload as { method?: string } | null)?.method;
     return (method !== undefined && SCANS.has(method) ? scan : main)(config);

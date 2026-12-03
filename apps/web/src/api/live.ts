@@ -1,3 +1,5 @@
+import { whileActive } from "./idle";
+
 /**
  * How often an account read refreshes, and how long its answer counts as fresh.
  *
@@ -27,10 +29,11 @@
  * `refetchIntervalInBackground` is deliberately absent, so polling stops in a
  * background tab. `/v1/portfolio` and `/v1/money` each read the chain, and the
  * portfolio also asks Jupiter for prices, so a forgotten tab would spend an RPC
- * quota all day on nobody.
+ * quota all day on nobody. A visible tab nobody has touched for five minutes
+ * stops too, and reads again on the first input (`idle.ts`).
  */
 export const LIVE = {
   staleTime: 30_000,
-  refetchInterval: 30_000,
+  ...whileActive(30_000),
   refetchOnWindowFocus: true,
 } as const;
